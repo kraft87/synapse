@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -122,7 +123,10 @@ PROJECT_RECENCY_INDEX = ColumnProbe(
 # probes per project instead of a pass over the whole heap (~3 ms vs ~19 ms on a copy of
 # prod's 52K episodes and 157 projects; 61 ms in prod). `project > ''` is both the start
 # of the walk and the "labeled" test: NULL and '' fail it.
-_RECENT_PROJECTS_SKIP_SCAN = """
+#
+# ``{exclude}`` is where the hidden-project test goes (see hidden_projects): inside
+# `latest`, so a hidden project leaves the window count as well as the list.
+_SKIP_SCAN_TEMPLATE = """
 WITH RECURSIVE labeled(project) AS (
   (SELECT project FROM episodes WHERE project > '' ORDER BY project LIMIT 1)
   UNION ALL
@@ -132,10 +136,53 @@ WITH RECURSIVE labeled(project) AS (
 ), latest AS (
   SELECT labeled.project,
          (SELECT max(e.created_at) FROM episodes e WHERE e.project = labeled.project) AS last_at
-  FROM labeled WHERE labeled.project IS NOT NULL
+  FROM labeled WHERE labeled.project IS NOT NULL{exclude}
 )
 SELECT project, count(*) OVER () AS n_projects FROM latest ORDER BY last_at DESC, project LIMIT %s
 """
+_RECENT_PROJECTS_SKIP_SCAN = _SKIP_SCAN_TEMPLATE.format(exclude="")
+# The same walk without the hidden projects. Params: (hidden projects, limit).
+_RECENT_PROJECTS_SKIP_SCAN_EXCLUDING = _SKIP_SCAN_TEMPLATE.format(
+    exclude=" AND NOT (lower(labeled.project) = ANY(%s))"
+)
+
+# Projects an operator keeps off the board, both lists of project slugs separated by
+# commas or whitespace. Both are empty by default, which leaves every board as it was.
+#   SYNAPSE_BOARD_HIDE_PROJECTS         hidden from every board but the project's own
+#   SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS  hidden from every board, the project's own included
+# The "Last 7 days" digest and the banner's project list are cross-project, so without
+# this one project's milestone text is put in front of every unrelated session.
+_HIDE_ENV = "SYNAPSE_BOARD_HIDE_PROJECTS"
+_HIDE_ALWAYS_ENV = "SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS"
+
+
+def _project_set(raw: str | None) -> frozenset[str]:
+    """The project slugs in a comma- or whitespace-separated list, lower-cased; empties
+    dropped."""
+    return frozenset(name.lower() for name in re.split(r"[,\s]+", raw or "") if name)
+
+
+def hidden_projects(project: str | None) -> tuple[list[str], list[str]]:
+    """``(exclude, hide_always)`` for a board built for ``project``, each sorted.
+
+    ``exclude`` is what the cross-project sections (the digest, the banner's project
+    list) leave out: the always-hidden projects, plus the hidden ones other than the
+    board's own project. ``hide_always`` is the always-hidden list alone, which is all
+    that applies to project notes: a project note is only ever on its own project's
+    board, so there is nothing to hide across projects.
+
+    Matching ignores case. A project label keeps its folder's case, so one project
+    reaches the server in several casings (ingestion/surfaces.py widens an allowlist for
+    the same reason), and an exact match would leave ``Alpha`` on the board with
+    ``alpha`` hidden. Both lists come back lower-cased, the board's own project is
+    lower-cased before it is taken out, and every query compares ``lower(project)``.
+
+    Read from the environment on every call, not at import: the lists are two short
+    strings, and a board built in a test sees the value the test set."""
+    hide_cross = _project_set(os.environ.get(_HIDE_ENV))
+    hide_always = _project_set(os.environ.get(_HIDE_ALWAYS_ENV))
+    own = frozenset({project.lower()}) if project else frozenset()
+    return sorted(hide_always | (hide_cross - own)), sorted(hide_always)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +194,10 @@ class _RecentProjectRow:
 
 
 def _banner_stats(
-    db_url: str, allowed_projects: list[str] | None = None, own_surface: str | None = None
+    db_url: str,
+    allowed_projects: list[str] | None = None,
+    own_surface: str | None = None,
+    exclude_projects: list[str] | None = None,
 ) -> tuple[int, int, list[str]]:
     """(total episodes, labeled projects, the newest-activity ones' names, capped at 12).
 
@@ -171,7 +221,17 @@ def _banner_stats(
     skipped in that branch — neither can answer a filtered question — but the filtered
     queries run over a small slice. ``own_surface`` (schema 057) widens them to the
     episodes the calling surface ingested itself, matching what recall will serve it.
+
+    ``exclude_projects`` (hidden_projects) takes those projects out of the name list and
+    out of the project count, on all three query paths, so the count never says more
+    projects than the caller could find named. The episode total is left alone: it is a
+    number that names nothing, and on the unrestricted path it is the reltuples estimate,
+    which cannot be filtered without paying for the exact count it exists to avoid.
     """
+    # Every row the three queries below return has a labeled project, so the test needs
+    # no NULL arm here (timeline_routes._recent_events, which reads unlabeled rows, has one).
+    hide_sql = " AND NOT (lower(project) = ANY(%s))" if exclude_projects else ""
+    hide_args: list[Any] = [exclude_projects] if exclude_projects else []
     with pg_pool.connection(db_url) as conn:
         own = own_surface_if_ready(conn, db_url, own_surface)  # None before schema 057
         scope = episode_scope_sql(allowed_projects, own)
@@ -185,9 +245,9 @@ def _banner_stats(
             n_episodes = int(row[0]) if row else 0
             rows = recent.execute(
                 "SELECT project, count(*) OVER () AS n_projects FROM episodes "  # nosec B608 — as above
-                f"WHERE {pred} AND project IS NOT NULL AND project <> '' "
+                f"WHERE {pred} AND project IS NOT NULL AND project <> ''{hide_sql} "
                 "GROUP BY project ORDER BY max(created_at) DESC, project LIMIT %s",
-                [*args, _RECENT_PROJECTS],
+                [*args, *hide_args, _RECENT_PROJECTS],
             ).fetchall()
         else:
             row = conn.execute(
@@ -200,13 +260,18 @@ def _banner_stats(
             # Unlabeled episodes (NULL — and '', defensively) are excluded in SQL so they
             # never consume one of the LIMIT slots or inflate the project count.
             if PROJECT_RECENCY_INDEX.ready(conn, db_url):
-                rows = recent.execute(_RECENT_PROJECTS_SKIP_SCAN, (_RECENT_PROJECTS,)).fetchall()
+                skip_scan = (
+                    _RECENT_PROJECTS_SKIP_SCAN_EXCLUDING
+                    if exclude_projects
+                    else _RECENT_PROJECTS_SKIP_SCAN
+                )
+                rows = recent.execute(skip_scan, [*hide_args, _RECENT_PROJECTS]).fetchall()
             else:
                 rows = recent.execute(
-                    "SELECT project, count(*) OVER () AS n_projects FROM episodes "
-                    "WHERE project IS NOT NULL AND project <> '' "
+                    "SELECT project, count(*) OVER () AS n_projects FROM episodes "  # nosec B608 — hide_sql is one of two literals; values are bound
+                    f"WHERE project IS NOT NULL AND project <> ''{hide_sql} "
                     "GROUP BY project ORDER BY max(created_at) DESC, project LIMIT %s",
-                    (_RECENT_PROJECTS,),
+                    [*hide_args, _RECENT_PROJECTS],
                 ).fetchall()
     n_projects = rows[0].n_projects if rows else 0
     return n_episodes, n_projects, [r.project for r in rows]
@@ -427,7 +492,13 @@ def build_board(
     Degrading to EMPTY is the only acceptable degradation here: a filtered section that
     errors must never come back unfiltered, which is why the filters are applied inside
     the queries rather than as a post-pass a failure could skip.
+
+    Hidden projects (``hidden_projects``: two env lists, empty by default) follow the
+    same rule, for every trust verdict: the digest and the banner's project list leave
+    out the hidden projects other than this board's own, and the always-hidden list also
+    takes a project's notes off its own board.
     """
+    exclude, hide_always = hidden_projects(project)
     st = trust if trust is not None else lookup_surface(db_url, surface)
     audience = st.audience_filter
     allowed = st.project_filter
@@ -435,7 +506,9 @@ def build_board(
 
     try:
         with pg_pool.connection(db_url) as conn:
-            notes = select_board_notes(conn, _OWNER, project, audience=audience)
+            notes = select_board_notes(
+                conn, _OWNER, project, audience=audience, exclude_project_notes=hide_always
+            )
             if notes:  # the ranking signal: recall_feedback helpful ratings, same connection
                 helpful = note_helpful_counts(conn)
                 for note in notes:
@@ -453,13 +526,14 @@ def build_board(
                 project=None,
                 allowed_projects=allowed,
                 own_surface=own,
+                exclude_projects=exclude,
             )
         )
     except psycopg.errors.UndefinedTable:
         events = []
 
     n_episodes, n_projects, project_names = _banner_stats(
-        db_url, allowed_projects=allowed, own_surface=own
+        db_url, allowed_projects=allowed, own_surface=own, exclude_projects=exclude
     )
 
     # A restricted surface is not served the owner's facts, and is not told the owner's name.

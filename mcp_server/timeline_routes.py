@@ -156,6 +156,7 @@ def _recent_events(
     project: str | None,
     allowed_projects: list[str] | None = None,
     own_surface: str | None = None,
+    exclude_projects: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Pure time-window read (no embeddings): the session-start milestones feed.
 
@@ -168,6 +169,13 @@ def _recent_events(
 
     ``own_surface`` (schema 057) also admits events whose source turn the calling
     surface ingested itself; the gate copies that stamp onto the event at write time.
+
+    ``exclude_projects`` is the board's hidden-project list (board.hidden_projects): events
+    of those projects are left out whatever the trust verdict. The list is lower-case and
+    the match ignores the label's case. The test is NULL-safe the
+    other way round from the allowlist: an unlabeled event is not one of the hidden
+    projects, so it stays. Like the allowlist it is part of the query, never a pass over
+    the rows, so a failure cannot return the events unfiltered.
     """
     with pg_pool.connection(db_url) as conn:
         q = (
@@ -188,6 +196,9 @@ def _recent_events(
         if scope is not None:
             q += f"AND {scope[0]} "
             params.extend(scope[1])
+        if exclude_projects:
+            q += "AND (project IS NULL OR NOT (lower(project) = ANY(%s))) "
+            params.append(exclude_projects)
         q += ") ranked WHERE day_rank <= %s ORDER BY t_valid DESC LIMIT %s"
         params.extend([_PER_PROJECT_DAY, limit])
         rows = conn.cursor(row_factory=class_row(_MilestoneRow)).execute(q, params).fetchall()

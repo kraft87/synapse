@@ -426,7 +426,11 @@ class NoteStore(DatabaseConnection):
 
 
 def select_board_notes(
-    conn: psycopg.Connection[Any], owner_id: str, project: str | None, audience: str | None = None
+    conn: psycopg.Connection[Any],
+    owner_id: str,
+    project: str | None,
+    audience: str | None = None,
+    exclude_project_notes: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Live notes for the board: every global-scope type (user/feedback/reference)
     plus the current project's project-notes. Ordered feedback -> user -> project ->
@@ -435,6 +439,11 @@ def select_board_notes(
 
     ``audience`` (schema 053) narrows to one tier — the board passes 'work-safe' for
     a restricted surface, None for a full-trust one.
+
+    ``exclude_project_notes`` drops the project-type notes of the named projects (the
+    board's always-hidden list, mcp_server/board.py; lower-case names, matched without
+    regard to the label's case). The global types are never dropped
+    by it, whatever project they carry.
 
     Takes the connection rather than owning one so the board can run it on a pooled
     connection (ingestion/pg_pool); dict rows come from the cursor, not the connection."""
@@ -447,6 +456,9 @@ def select_board_notes(
     if audience is not None:
         clauses.append("audience = %s")
         params.append(audience)
+    if exclude_project_notes:
+        clauses.append("NOT (type = 'project' AND lower(project) = ANY(%s))")
+        params.append(exclude_project_notes)
     with conn.cursor(row_factory=dict_row) as cur:
         rows = cur.execute(
             "SELECT id, hook, type, project, audience, updated_at FROM notes "  # nosec B608 — clause list is literal, values are bound
