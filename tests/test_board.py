@@ -881,3 +881,229 @@ def test_a_busy_day_cannot_crowd_older_days_off_the_timeline(conn, db_url):
     text = _board(db_url, None)["text"]
     assert "Quiet day five" in text
     assert sum("Busy day" in ln for ln in text.splitlines()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Hidden projects (SYNAPSE_BOARD_HIDE_PROJECTS / SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS)
+# ---------------------------------------------------------------------------
+
+_HIDE = "SYNAPSE_BOARD_HIDE_PROJECTS"
+_HIDE_ALWAYS = "SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS"
+
+
+def _hide(monkeypatch, cross=None, always=None):
+    """Set the two hide lists for one test (None unsets); monkeypatch restores both."""
+    for name, value in ((_HIDE, cross), (_HIDE_ALWAYS, always)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+def _hidden_fixture(conn, db_url):
+    """Two projects with an episode, a milestone and a project note each, an unlabeled
+    milestone and a global note. Each milestone has a day of its own: the digest keeps
+    one line per day, so two on one day would hide one of them whatever the filter did."""
+    _wipe(conn)
+    _episode(conn, "s-e", 1, "alpha", days_ago=1)
+    _episode(conn, "s-s", 1, "synapse", days_ago=2)
+    _event(conn, "Alpha sync milestone", days_ago=1, project="alpha", ref="hp:1")
+    _event(conn, "Synapse board milestone", days_ago=2, project="synapse", ref="hp:2")
+    _event(conn, "Unlabeled milestone", days_ago=3, project=None, ref="hp:3")
+    db = Database(db_url)
+    _note(db, type="project", hook="Alpha project state", project="alpha")
+    _note(db, type="project", hook="Synapse project state", project="synapse")
+    _note(db, type="user", hook="Global user fact")
+    db.close()
+
+
+def test_hide_lists_split_on_commas_and_whitespace(monkeypatch):
+    from mcp_server.board import hidden_projects
+
+    _hide(monkeypatch)
+    assert hidden_projects("synapse") == ([], [])
+    _hide(monkeypatch, cross=" alpha, beta\tproxy,,\n", always="vault ,alpha")
+    assert hidden_projects("synapse") == (
+        ["alpha", "beta", "proxy", "vault"],
+        ["alpha", "vault"],
+    )
+    # A board's own project leaves the cross-project list, never the always list.
+    assert hidden_projects("beta")[0] == ["alpha", "proxy", "vault"]
+    assert hidden_projects("alpha")[0] == ["alpha", "beta", "proxy", "vault"]
+    assert hidden_projects(None)[0] == ["alpha", "beta", "proxy", "vault"]
+    # Case is ignored: the lists are lower-cased, and so is the board's own project.
+    _hide(monkeypatch, cross="Alpha, BETA", always="Vault")
+    assert hidden_projects("synapse") == (["alpha", "beta", "vault"], ["vault"])
+    assert hidden_projects("ALPHA")[0] == ["beta", "vault"]
+
+
+def test_no_hide_list_leaves_the_board_unchanged(conn, db_url, monkeypatch):
+    _hidden_fixture(conn, db_url)
+    _hide(monkeypatch)
+    unset = _board(db_url, "synapse")["text"]
+    assert "Alpha sync milestone" in unset and "Unlabeled milestone" in unset
+    assert "2 episodes across 2 projects (most recent: alpha, synapse)." in unset
+    _hide(monkeypatch, cross="", always=" , ")  # set but empty is the same as unset
+    assert _board(db_url, "synapse")["text"] == unset
+
+
+def test_hidden_project_is_off_other_boards_and_on_its_own(conn, db_url, monkeypatch):
+    _hidden_fixture(conn, db_url)
+    _hide(monkeypatch, cross="alpha")
+
+    for other in ("synapse", None):
+        out = _board(db_url, other)
+        text = out["text"]
+        assert "Alpha" not in text and "alpha" not in text
+        assert "Synapse board milestone" in text
+        assert "Unlabeled milestone" in text  # no project is not a hidden project
+        assert "2 episodes across 1 projects (most recent: synapse)." in text
+        assert len(out["event_ids"]) == 2  # the serve record holds what was shown
+
+    own = _board(db_url, "alpha")["text"]
+    assert "(alpha): Alpha sync milestone" in own
+    assert "Alpha project state" in own
+    assert "2 episodes across 2 projects (most recent: alpha, synapse)." in own
+    assert "Synapse board milestone" in own and "Unlabeled milestone" in own
+
+
+def test_always_hidden_project_is_off_its_own_board_too(conn, db_url, monkeypatch):
+    _hidden_fixture(conn, db_url)
+    _hide(monkeypatch, always="alpha")
+
+    own = _board(db_url, "alpha")
+    text = own["text"]
+    assert "Alpha sync milestone" not in text and "Alpha project state" not in text
+    assert "(most recent: synapse)" in text and "across 1 projects" in text
+    assert "Global user fact" in text and own["n_notes"] == 1  # global notes stay
+    assert "Synapse board milestone" in text and "Unlabeled milestone" in text
+
+    other = _board(db_url, "synapse")["text"]
+    assert "Alpha" not in other and "alpha" not in other
+    assert "Synapse project state" in other  # only the named project's notes go
+
+
+def test_always_list_wins_over_the_own_project_exception(conn, db_url, monkeypatch):
+    _hidden_fixture(conn, db_url)
+    _hide(monkeypatch, cross="alpha", always="alpha")
+    text = _board(db_url, "alpha")["text"]
+    assert "Alpha sync milestone" not in text and "Alpha project state" not in text
+
+
+def test_hidden_project_notes_of_a_global_type_are_kept(conn, db_url, monkeypatch):
+    """The always list drops project-type notes only: a user, feedback or reference note
+    that carries the project's slug is global and stays on every board."""
+    _wipe(conn)
+    db = Database(db_url)
+    _note(db, type="feedback", hook="Rule filed under the hidden project", project="alpha")
+    _note(db, type="project", hook="Hidden project state", project="alpha")
+    db.close()
+    _hide(monkeypatch, always="alpha")
+    text = _board(db_url, "alpha")["text"]
+    assert "Rule filed under the hidden project" in text
+    assert "Hidden project state" not in text
+
+
+def test_hidden_projects_leave_a_restricted_board_too(conn, db_url, monkeypatch):
+    """The hide lists apply under every trust verdict: an allowlisted project that is
+    hidden leaves the restricted digest and banner (the scoped query path)."""
+    _hidden_fixture(conn, db_url)
+    surface = register_restricted(conn, ["alpha", "synapse"])
+    _hide(monkeypatch)
+    assert "Alpha sync milestone" in build_board(db_url, "synapse", surface)["text"]
+    _hide(monkeypatch, cross="alpha")
+    text = build_board(db_url, "synapse", surface)["text"]
+    assert "Alpha" not in text and "alpha" not in text
+    assert "Synapse board milestone" in text
+    assert "across 1 projects (most recent: synapse)." in text
+
+
+def test_banner_exclusion_agrees_on_every_query_path(conn, db_url, monkeypatch):
+    """The skip scan, the GROUP BY it replaces and the scoped query drop the same
+    projects from the list and from the count; the episode total is not touched."""
+    from ingestion.schema_check import ColumnProbe
+    from mcp_server import board
+
+    _many_projects(conn)
+    hidden = ["proj00", "proj03", "no-such-project"]
+    expected = [
+        p for p in [f"proj{i:02d}" for i in (0, 1, 3, 4, 2, *range(5, 20))] if p not in hidden
+    ]
+
+    skip_scan = board._banner_stats(db_url, exclude_projects=hidden)
+    assert skip_scan == (42, 18, expected[:12])
+
+    scoped = board._banner_stats(
+        db_url, allowed_projects=[f"proj{i:02d}" for i in range(20)], exclude_projects=hidden
+    )
+    assert scoped == (40, 18, expected[:12])  # 40: the allowlist drops the unlabeled rows
+
+    monkeypatch.setattr(board, "_RECENT_PROJECTS_SKIP_SCAN_EXCLUDING", "SELECT no_such_column")
+    monkeypatch.setattr(
+        board, "PROJECT_RECENCY_INDEX", ColumnProbe(board.PROJECT_RECENCY_INDEX._sql, "t")
+    )
+    conn.execute("DROP INDEX episodes_project_created_idx")
+    try:
+        assert board._banner_stats(db_url, exclude_projects=hidden) == skip_scan
+    finally:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS episodes_project_created_idx "
+            "ON episodes (project, created_at)"
+        )
+
+
+def test_recent_events_exclusion_keeps_unlabeled_events(conn, db_url):
+    from mcp_server.timeline_routes import _recent_events
+
+    _hidden_fixture(conn, db_url)
+
+    def facts(**kw):
+        return [e["fact"] for e in _recent_events(db_url, 7, 2, 10, None, **kw)]
+
+    everything = ["Alpha sync milestone", "Synapse board milestone", "Unlabeled milestone"]
+    assert facts() == everything
+    assert facts(exclude_projects=[]) == everything
+    assert facts(exclude_projects=["alpha"]) == everything[1:]
+    assert facts(exclude_projects=["alpha", "synapse"]) == ["Unlabeled milestone"]
+
+
+def test_hide_lists_match_project_labels_in_any_case(conn, db_url, monkeypatch):
+    """A label keeps its folder's case, so one project is stored in several casings.
+    Hiding ``alpha`` hides ``Alpha`` on every query path, and a board built for either
+    casing is still the project's own board."""
+    from mcp_server import board
+
+    _wipe(conn)
+    _episode(conn, "s-e", 1, "Alpha", days_ago=1)
+    _episode(conn, "s-s", 1, "synapse", days_ago=2)
+    _event(conn, "Mixed-case sync milestone", days_ago=1, project="Alpha", ref="hc:1")
+    _event(conn, "Synapse board milestone", days_ago=2, project="synapse", ref="hc:2")
+    db = Database(db_url)
+    _note(db, type="project", hook="Mixed-case project state", project="Alpha")
+    db.close()
+
+    for hide_list in ("alpha", "ALPHA"):
+        _hide(monkeypatch, cross=hide_list)
+        text = _board(db_url, "synapse")["text"]
+        assert "lpha" not in text and "Mixed-case" not in text
+        assert "across 1 projects (most recent: synapse)." in text
+        for own in ("Alpha", "alpha"):
+            assert "Mixed-case sync milestone" in _board(db_url, own)["text"]
+
+    _hide(monkeypatch, always="alpha")
+    own = _board(db_url, "Alpha")["text"]
+    assert "Mixed-case" not in own and "(most recent: synapse)" in own
+
+    # The scoped query and the GROUP BY fallback, which the boards above did not run.
+    assert board._banner_stats(
+        db_url, allowed_projects=["Alpha", "synapse"], exclude_projects=["alpha"]
+    ) == (2, 1, ["synapse"])
+    monkeypatch.setattr(board, "PROJECT_RECENCY_INDEX", _NeverReady())
+    assert board._banner_stats(db_url, exclude_projects=["alpha"])[1:] == (1, ["synapse"])
+
+
+class _NeverReady:
+    """A schema probe that reports the index as missing, so the GROUP BY serves."""
+
+    def ready(self, conn, db_url):
+        return False
