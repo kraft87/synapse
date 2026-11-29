@@ -498,8 +498,15 @@ def process_pending(
     committed on its own and nothing is held open across an LLM or embedder call.
     ``llm`` None skips contextualizing: chunks are embedded bare and their prefix stays
     NULL, so a later pass with a client contextualizes and re-embeds them. A failed
-    contextualize (``stats.failed``) leaves the same state. A transport error stops
-    contextualizing for this pass (``stats.stopped``) and embedding still runs.
+    contextualize (``stats.failed``) leaves the same state. Embedding always runs.
+
+    Transport errors follow the fact-audience stage's rule: a usage limit stops
+    contextualizing at once (``stats.stopped``). Any other transport error (a 4xx can be
+    one request's fault, e.g. a prompt the provider rejects) makes the artifact a suspect
+    and the pass moves on; a suspect followed by a success in the same pass is counted
+    as failed, so one bad artifact cannot block the queue. Two transport errors in a
+    row, or suspects with no success after them, stop the pass with nothing counted:
+    the provider is down, not the artifact.
     ``skip_chunk`` / ``skip_context`` are artifact ids the caller has given up on."""
     stats = ProcessStats()
     transport = _transport_errors()
@@ -516,6 +523,11 @@ def process_pending(
             stats.unchunkable.append(int(r[0]))
 
     if llm is not None:
+        from ingestion.llm_client import UsageLimitError
+
+        suspects: list[int] = []  # transport errors not yet known to be the artifact's
+        run = 0  # transport errors in a row
+        last_transport = ""
         todo = pending_context(conn, kinds, limit, exclude=skip_context)
         conn.commit()
         for artifact_id, content in todo:
@@ -530,11 +542,17 @@ def process_pending(
                     contexts, err = generate_contexts(
                         llm, [c[2] for c in chunks], content, model=model
                     )
-                except transport as e:
-                    # Not this artifact's fault: it is not counted as failed, and its
-                    # chunks embed bare below until a later pass contextualizes them.
+                except UsageLimitError as e:
                     stats.stopped = f"{type(e).__name__}: {e}"[:200]
                     break
+                except transport as e:
+                    suspects.append(artifact_id)
+                    last_transport = f"{type(e).__name__}: {e}"[:200]
+                    run += 1
+                    if run >= 2:
+                        stats.stopped = last_transport
+                        break
+                    continue
             if contexts is None:
                 logger.warning(
                     "web documents: contextualize failed for artifact %d: %s",
@@ -546,6 +564,11 @@ def process_pending(
             write_contexts(conn, [c[0] for c in chunks], contexts)
             conn.commit()
             stats.contextualized += 1
+            # The provider answered after the suspects failed: they failed on their own.
+            stats.failed.extend(suspects)
+            suspects, run = [], 0
+        if suspects and not stats.stopped:
+            stats.stopped = last_transport
 
     tried = 0  # chunks sent to the embedder: the bound, whatever the guarded writes kept
     while tried < embed_cap:

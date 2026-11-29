@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from ingestion import web_documents as wd
-from ingestion.llm_client import UsageLimitError
+from ingestion.llm_client import LLMHTTPError, UsageLimitError
 
 
 class _Conn:
@@ -193,7 +193,40 @@ def test_a_failed_contextualize_is_reported_and_still_embedded_bare(monkeypatch)
     assert "contextualize failed for 1" in stats.line()
 
 
-def test_a_transport_error_stops_contextualizing_but_not_embedding(monkeypatch):
+def test_an_artifact_that_breaks_calls_on_its_own_does_not_block_the_queue(monkeypatch):
+    store = _Store(to_chunk={1: 2, 2: 2})
+    store.install(monkeypatch)
+    llm = _LLM(LLMHTTPError("HTTP 400: prompt rejected", status_code=400))
+
+    stats = wd.process_pending(_Conn(), _Embedder(), llm, limit=5)
+
+    assert len(llm.calls) == 2  # artifact 2 was still tried
+    assert stats.contextualized == 1
+    assert stats.failed == [1]  # the provider answered after it: its own failure
+    assert stats.stopped == ""
+    assert stats.embedded == 4
+
+
+def test_transport_errors_with_no_success_stop_and_count_nothing(monkeypatch):
+    store = _Store(to_chunk={1: 2, 2: 2, 3: 2})
+    store.install(monkeypatch)
+    llm = _LLM(LLMHTTPError("HTTP 401", status_code=401), LLMHTTPError("HTTP 401"))
+
+    stats = wd.process_pending(_Conn(), _Embedder(), llm, limit=5)
+
+    assert len(llm.calls) == 2  # two in a row: the provider is down, artifact 3 not tried
+    assert stats.stopped.startswith("LLMHTTPError")
+    assert stats.failed == []
+    assert stats.embedded == 6
+
+    # A lone suspect with nothing after it is not counted either.
+    store = _Store(to_chunk={1: 2})
+    store.install(monkeypatch)
+    stats = wd.process_pending(_Conn(), _Embedder(), _LLM(LLMHTTPError("x")), limit=5)
+    assert stats.failed == [] and stats.stopped
+
+
+def test_a_usage_limit_stops_contextualizing_but_not_embedding(monkeypatch):
     store = _Store(to_chunk={1: 2, 2: 2})
     store.install(monkeypatch)
     emb = _Embedder()
@@ -319,7 +352,10 @@ def test_poller_stage_passes_the_batch_and_model(monkeypatch):
     rec = _Recorder(wd.ProcessStats(embedded=4))
     monkeypatch.setattr(wd, "process_pending", rec)
     monkeypatch.setenv("SYNAPSE_WEB_DOCUMENTS_BATCH", "2")
-    monkeypatch.setenv("SYNAPSE_WEB_CONTEXT_MODEL", "claude-sonnet-4-5")
+    from ingestion import llm_client
+
+    stages: list[str] = []
+    monkeypatch.setattr(llm_client, "stage_model", lambda s: stages.append(s) or "stage-model")
     llm = object()
 
     assert _poller(web_embedder=object(), web_llm=llm).process_web_documents() == 4
@@ -327,7 +363,8 @@ def test_poller_stage_passes_the_batch_and_model(monkeypatch):
     (call,) = rec.calls
     assert call["llm"] is llm
     assert call["limit"] == 2
-    assert call["model"] == "claude-sonnet-4-5"
+    assert call["model"] == "stage-model"
+    assert stages == [wd.STAGE]
 
 
 def test_poller_stage_without_an_llm_still_runs(monkeypatch):
