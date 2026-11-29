@@ -8,9 +8,14 @@ Two phases (both idempotent):
   2. Embed: for any web_chunks with is_embedded=false, batch through the
      configured embedder and UPDATE the embedding column.
 
-Kinds default to research_brief only. Generic web_scrape capture stopped in
-July 2026 and its chunks scored 10 helpful / 125 noise in recall feedback, so
-it is not rebuilt; pass --kinds web_scrape to chunk one explicitly.
+Kinds default to the served kinds (ingestion.web_documents.SERVED_KINDS:
+research_brief). Generic web_scrape capture stopped in July 2026 and its chunks
+scored 10 helpful / 125 noise in recall feedback, so it is not rebuilt; pass
+--kinds web_scrape to chunk one explicitly.
+
+The poller runs the same steps on a bounded batch every full cycle
+(ingestion/web_documents.py), so this script is for backfills and --reset; the
+work lives in that module and this is its CLI.
 
 The embedder comes from ingestion.embedding.create_embedder, the factory recall
 builds its query embedder with, and is validated against synapse_meta, so chunk
@@ -38,10 +43,11 @@ import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from ingestion import web_documents
 from ingestion.embedding import create_embedder, embed_provider
 from ingestion.web_chunker import chunk_markdown
 
-DEFAULT_KINDS = ("research_brief",)
+DEFAULT_KINDS = web_documents.SERVED_KINDS
 
 
 def load_env() -> str:
@@ -74,18 +80,7 @@ def connect(db_url: str, *, read_only: bool = False) -> psycopg.Connection[Any]:
 
 
 def _pending(conn: psycopg.Connection[Any], kinds: Sequence[str]) -> list[Any]:
-    return conn.execute(
-        """
-        SELECT a.id, a.content_markdown, a.fetched_at, a.kind, a.tool_use_id
-        FROM web_artifacts a
-        WHERE a.kind = ANY(%s)
-          AND a.content_markdown IS NOT NULL
-          AND LENGTH(a.content_markdown) > 0
-          AND NOT EXISTS (SELECT 1 FROM web_chunks c WHERE c.web_artifact_id = a.id)
-        ORDER BY a.id
-        """,
-        (list(kinds),),
-    ).fetchall()
+    return web_documents.pending_chunk(conn, kinds)
 
 
 def dry_run(conn: psycopg.Connection[Any], kinds: Sequence[str] = DEFAULT_KINDS) -> tuple[int, int]:
@@ -115,63 +110,41 @@ def phase_chunk(
 ) -> tuple[int, int]:
     """Chunk artifacts that don't yet have any chunks. Returns (artifacts, chunks_written)."""
     rows = _pending(conn, kinds)
+    conn.commit()  # end the read: each artifact is chunked and committed on its own
 
     artifacts_done = 0
     chunks_written = 0
-    for artifact_id, content, fetched_at, _kind, _tool_use_id in rows:
-        chunks = chunk_markdown(content)
-        if not chunks:
+    for row in rows:
+        n = web_documents.chunk_artifact(conn, int(row[0]))
+        conn.commit()
+        if not n:
             continue
-        with conn.cursor() as cur:
-            cur.executemany(
-                """
-                INSERT INTO web_chunks
-                    (web_artifact_id, idx, content, char_start, char_end, content_ts)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (web_artifact_id, idx) DO NOTHING
-                """,
-                [
-                    (artifact_id, c.idx, c.content, c.char_start, c.char_end, fetched_at)
-                    for c in chunks
-                ],
-            )
         artifacts_done += 1
-        chunks_written += len(chunks)
+        chunks_written += n
         if artifacts_done % 25 == 0:
-            conn.commit()
             print(
                 f"  chunked {artifacts_done}/{len(rows)} artifacts ({chunks_written} chunks)",
                 file=sys.stderr,
             )
-    conn.commit()
     return artifacts_done, chunks_written
 
 
 def phase_embed(conn: psycopg.Connection[Any], embedder: Any, batch_size: int = 128) -> int:
-    """Embed pending web_chunks (is_embedded=false). Returns count embedded."""
+    """Embed pending web_chunks (is_embedded=false) of any kind. Returns count embedded."""
     total = 0
     t0 = time.time()
+    last: list[Any] = []
     while True:
-        rows = conn.execute(
-            """
-            SELECT id, content, COALESCE(context_prefix, '') AS context_prefix
-            FROM web_chunks WHERE is_embedded = false
-            ORDER BY id LIMIT %s
-            """,
-            (batch_size,),
-        ).fetchall()
-        if not rows:
+        rows = web_documents.pending_embed(conn, batch_size)
+        conn.commit()  # end the read: no transaction stays open across the embed call
+        if not rows or rows == last:
+            # The same rows twice: another writer changed their prefixes meanwhile, so
+            # the guarded write kept none. Leave them for the next run rather than spin.
             break
-        ids = [r[0] for r in rows]
-        # Prepend Contextual Retrieval prefix if present so the embedding
-        # captures "where this chunk fits in the doc" alongside the chunk.
-        texts = [(r[2] + "\n\n" + r[1]) if r[2] else r[1] for r in rows]
-        embeddings = embedder.embed(texts, task="document")
-        with conn.cursor() as cur:
-            cur.executemany(
-                "UPDATE web_chunks SET embedding = %s::vector, is_embedded = true WHERE id = %s",
-                [(emb, cid) for cid, emb in zip(ids, embeddings, strict=True)],
-            )
+        last = rows
+        # The Contextual Retrieval prefix, when present, is embedded with the chunk.
+        embeddings = web_documents.embed_rows(embedder, rows)
+        web_documents.write_embeddings(conn, rows, embeddings)
         conn.commit()
         total += len(rows)
         rate = total / max(time.time() - t0, 0.1)

@@ -56,6 +56,14 @@ def _web_audience_batch() -> int:
 # same quota and backend.
 _FACT_AUDIENCE_PAUSE_S = 1800
 
+# The web-documents stage's contextualize step: after a transport error (provider down, a
+# usage limit) it sits out this long, as the fact-audience stage does; chunking and
+# embedding keep running, so new documents are still served, embedded bare.
+_WEB_CONTEXT_PAUSE_S = 1800
+# Contextualize attempts per artifact before this process gives up on it. Its chunks stay
+# embedded bare with a NULL prefix; a restart (or the script) tries it again.
+_WEB_CONTEXT_MAX_FAILURES = 3
+
 
 class Poller:
     def __init__(
@@ -64,8 +72,19 @@ class Poller:
         extraction_pipeline: ExtractionPipeline | None = None,
         worker_factory: Callable[[], tuple[Database, ExtractionPipeline]] | None = None,
         audience_llm: Any | None = None,
+        web_embedder: Any | None = None,
+        web_llm: Any | None = None,
     ) -> None:
         self._db = db
+        # Embedder and LLM client for the web-documents stage (ingestion/web_documents.py).
+        # No embedder skips the stage; no LLM client embeds chunks without a context prefix.
+        self._web_embedder = web_embedder
+        self._web_llm = web_llm
+        # Per artifact id: contextualize failures this process has seen, and artifacts that
+        # chunk to nothing. Both keep a stuck artifact from taking a batch slot every cycle.
+        self._web_context_failures: dict[int, int] = {}
+        self._web_unchunkable: set[int] = set()
+        self._web_context_paused_until = 0.0
         # LLM client for the web-audience classifier (ingestion/web_audience.py). None
         # (tests, callers that don't wire it) skips the stage.
         self._audience_llm = audience_llm
@@ -110,6 +129,54 @@ class Poller:
         if n:
             logger.info(stats.line())
         return n
+
+    def process_web_documents(self) -> int:
+        """Chunk, contextualize and embed a bounded batch of web artifacts of a served
+        kind (:data:`ingestion.web_documents.SERVED_KINDS`), so recall serves them with no
+        client cron. A no-op without an embedder or with ``SYNAPSE_WEB_DOCUMENTS=0``.
+
+        Contextualizing is skipped without an LLM client, for an artifact that failed
+        :data:`_WEB_CONTEXT_MAX_FAILURES` times, and for :data:`_WEB_CONTEXT_PAUSE_S`
+        after a transport error; the chunks are then embedded bare (prefix NULL) and a
+        later cycle can contextualize and re-embed them. Returns chunks embedded."""
+        from ingestion import web_documents
+        from ingestion.llm_client import stage_model
+
+        if self._web_embedder is None or not web_documents.enabled():
+            return 0
+        llm = self._web_llm
+        if llm is not None and time.monotonic() < self._web_context_paused_until:
+            llm = None
+        given_up = [
+            aid for aid, n in self._web_context_failures.items() if n >= _WEB_CONTEXT_MAX_FAILURES
+        ]
+        with self._db._conn() as conn:
+            stats = web_documents.process_pending(
+                conn,
+                self._web_embedder,
+                llm,
+                limit=web_documents.batch_from_env(),
+                model=stage_model(web_documents.STAGE) if llm is not None else None,
+                skip_chunk=sorted(self._web_unchunkable),
+                skip_context=given_up,
+            )
+        self._web_unchunkable.update(stats.unchunkable)
+        for aid in stats.failed:
+            n = self._web_context_failures.get(aid, 0) + 1
+            self._web_context_failures[aid] = n
+            if n == _WEB_CONTEXT_MAX_FAILURES:
+                logger.warning(
+                    "web documents: giving up contextualizing artifact %d after %d failures; "
+                    "its chunks stay embedded without a prefix",
+                    aid,
+                    n,
+                )
+        if stats.stopped:
+            self._web_context_paused_until = time.monotonic() + _WEB_CONTEXT_PAUSE_S
+            logger.warning("%s; pausing contextualize %ds", stats.line(), _WEB_CONTEXT_PAUSE_S)
+        elif stats.worked():
+            logger.info(stats.line())
+        return stats.embedded
 
     def label_fact_audience(self) -> int:
         """Label a bounded batch of unlabelled KG facts work-safe or personal, so restricted
@@ -482,6 +549,12 @@ class Poller:
                     except Exception as e:
                         logger.error("Embed pending failed: %s", e, exc_info=True)
                     try:
+                        self.process_web_documents()
+                    except Exception as e:
+                        # An embedder or database failure: the work already committed
+                        # stays, the rest stays pending and the next cycle retries it.
+                        logger.error("Web documents processing failed: %s", e, exc_info=True)
+                    try:
                         self.label_web_audience()
                     except Exception as e:
                         # Includes provider/transport errors: the batch's remaining
@@ -574,4 +647,11 @@ def make_poller(
         )
         return wdb, wpipe
 
-    return Poller(db=db, extraction_pipeline=pipeline, worker_factory=_worker, audience_llm=llm)
+    return Poller(
+        db=db,
+        extraction_pipeline=pipeline,
+        worker_factory=_worker,
+        audience_llm=llm,
+        web_embedder=embedder,
+        web_llm=llm,
+    )
