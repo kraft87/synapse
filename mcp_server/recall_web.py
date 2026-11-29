@@ -12,6 +12,7 @@ import logging
 from typing import Any
 
 from ingestion.surfaces import WEB_AUDIENCE_PROBE
+from ingestion.web_documents import SERVED_KINDS
 from mcp_server.kg_pg import _vec_literal
 from mcp_server.recall_ranking import merge_rrf as _merge_rrf
 from mcp_server.recall_warnings import error_brief as _err_brief
@@ -19,12 +20,10 @@ from mcp_server.recall_warnings import warn as _warn
 
 logger = logging.getLogger(__name__)
 
-#: The ``web_artifacts.kind`` values the web bucket serves. A research brief is a
-#: synthesis written for reuse. A raw scraped page or search result list (``web_scrape``,
-#: ``search_result_set``) stays stored and is not served: in rated recalls, scraped page
-#: chunks were 10 helpful against 159 noise. The predicate is in both SQL legs, ahead of
-#: their LIMIT, so unserved kinds cannot crowd briefs out of the candidate pool.
-SERVED_KINDS: tuple[str, ...] = ("research_brief",)
+# SERVED_KINDS: the web_artifacts.kind values the web bucket serves, defined once in
+# ingestion.web_documents so the poller processes exactly the kinds recall serves. The
+# predicate is in both SQL legs, ahead of their LIMIT, so unserved kinds cannot crowd
+# briefs out of the candidate pool.
 
 
 class RecallWebMixin:
