@@ -380,7 +380,10 @@ def main(argv):
     enrolled = _record_server(client, server) if server else False
     _ensure_path(bin_dir)
     if not enrolled:
-        _say("Now run: synapse login")
+        # A server set up with `synapse-admin bootstrap` has no sign-in, so its first
+        # machine stores the printed token; plain `synapse login` is for a server with one.
+        _say("Now run: synapse login --token")
+        _say("  (plain `synapse login` on a server with GitHub or OIDC sign-in)")
     return 0
 
 

@@ -530,7 +530,10 @@ def test_a_fresh_install_unpacks_the_client_and_writes_the_shims(tmp_path):
     assert "Installed Synapse client 1.0.0" in out
     assert f"Recorded the server {_SERVER}" in out
     assert f'export PATH="{bin_dir}:$PATH"' in out and "~/.bashrc" in out
-    assert out.rstrip().splitlines()[-1] == "Now run: synapse login"
+    assert out.rstrip().splitlines()[-2:] == [
+        "Now run: synapse login --token",
+        "  (plain `synapse login` on a server with GitHub or OIDC sign-in)",
+    ]
 
 
 def test_an_existing_different_url_is_kept_and_the_switch_command_is_printed(tmp_path):

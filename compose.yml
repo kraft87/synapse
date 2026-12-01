@@ -59,7 +59,11 @@ services:
       - ./schema:/schema:ro
       - ./scripts/apply_schema.sh:/apply_schema.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U synapse"]
+      # Over TCP, not the unix socket: on a first boot the image runs a
+      # temporary socket-only server while it applies the schema, then
+      # restarts. A socket check reports that temporary server as healthy, the
+      # app services start, and they crash once on "Connection refused".
+      test: ["CMD-SHELL", "pg_isready -U synapse -h 127.0.0.1"]
       interval: 10s
       timeout: 5s
       retries: 5
