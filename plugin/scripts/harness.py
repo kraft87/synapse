@@ -59,11 +59,29 @@ DROPPED_OPTIONS = (
 _CLI_TIMEOUT = 180  # `marketplace add` clones the repo
 
 
+def _claude_exe() -> str | None:
+    """The ``claude`` CLI: on PATH, or where Claude Code's own installer puts it.
+
+    That installer writes ``~/.local/bin/claude`` and can leave the directory off PATH
+    (on Windows it does, and only prints how to add it). Without this second look
+    ``synapse login`` there took the settings.json route, which needs two restarts.
+    """
+    exe = shutil.which("claude")
+    if exe:
+        return exe
+    native = Path(os.path.expanduser("~")) / ".local" / "bin"
+    for name in ("claude.exe", "claude"):
+        candidate = native / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def detect() -> dict[str, bool]:
     """Which harnesses this machine has: the CLI on PATH, or its config dir."""
     home = Path(os.path.expanduser("~"))
     return {
-        "claude": bool(shutil.which("claude")) or config.CONFIG_DIR.is_dir(),
+        "claude": bool(_claude_exe()) or config.CONFIG_DIR.is_dir(),
         "codex": bool(shutil.which("codex")) or (home / ".codex").is_dir(),
     }
 
@@ -199,7 +217,7 @@ def _json_out(done) -> list | dict | None:
 
 def claude_plugin_id(runner=subprocess.run) -> str | None:
     """The installed Synapse plugin's id (``synapse@<marketplace>``), or None."""
-    exe = shutil.which("claude")
+    exe = _claude_exe()
     if exe:
         plugins = _json_out(_run([exe, "plugin", "list", "--json"], runner))
         for p in plugins if isinstance(plugins, list) else []:
@@ -212,7 +230,7 @@ def claude_plugin_id(runner=subprocess.run) -> str | None:
 def install_claude(url: str, runner=subprocess.run) -> str:
     """Install (or update the URL of) the Claude Code plugin. Returns a one-line report.
     Raises RuntimeError when nothing could be done."""
-    exe = shutil.which("claude")
+    exe = _claude_exe()
     if exe:
         why = _claude_cli(exe, url, runner)
         if not why:
@@ -308,7 +326,7 @@ def _settings_bootstrap(url: str) -> None:
 
 def update_claude(runner=subprocess.run) -> str | None:
     """Refresh the marketplace and update the plugin, when the CLI is there."""
-    exe = shutil.which("claude")
+    exe = _claude_exe()
     pid = claude_plugin_id(runner)
     if not exe or not pid:
         return None

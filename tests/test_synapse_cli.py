@@ -1049,6 +1049,26 @@ def _assert_bootstrapped(settings: dict, key: str = "synapse@synapse") -> None:
     assert settings["pluginConfigs"][key]["options"] == {"SYNAPSE_URL": _URL}
 
 
+def test_a_claude_cli_off_path_is_found_where_its_installer_puts_it(monkeypatch):
+    """Claude Code's Windows installer leaves ~/.local/bin off PATH; login must still
+    install the plugin through the CLI instead of the two-restart settings route."""
+    _write_home({"url": _URL, "token": _DEVICE})
+    harness = _load("harness")
+    monkeypatch.setattr(harness.shutil, "which", lambda _name: None)
+    native = Path(os.environ["HOME"]) / ".local" / "bin" / "claude"
+    native.parent.mkdir(parents=True)
+    native.write_text("#!/bin/sh\n", encoding="utf-8")
+    native.chmod(0o755)
+    # _ClaudeCli checks every command line starts with the executable it expects.
+    monkeypatch.setattr(sys.modules[__name__], "_CLAUDE_EXE", str(native))
+    claude = _ClaudeCli()
+
+    report = harness.install_claude(_URL, runner=claude)
+    assert report == f"Claude Code: plugin installed, SYNAPSE_URL={_URL}"
+    assert claude.calls
+    assert harness.detect()["claude"] is True
+
+
 @pytest.mark.parametrize("failing", ["marketplace list", "marketplace add", "plugin install"])
 def test_a_failing_claude_cli_falls_back_to_the_settings_bootstrap_without_a_token(
     claude_harness, capsys, failing
@@ -2262,6 +2282,14 @@ def test_a_passthrough_tools_exit_code_is_the_commands(cli, monkeypatch):
 def test_version_prints_the_plugin_manifest_version(cli, capsys):
     manifest = json.loads((_REPO / "plugin" / ".claude-plugin" / "plugin.json").read_text())
     assert cli.run("version") == 0
+    assert capsys.readouterr().out == f"{manifest['version']}\n"
+
+
+def test_the_version_flag_prints_the_same_version(cli, capsys):
+    manifest = json.loads((_REPO / "plugin" / ".claude-plugin" / "plugin.json").read_text())
+    with pytest.raises(SystemExit) as stop:
+        cli.run("--version")
+    assert stop.value.code == 0
     assert capsys.readouterr().out == f"{manifest['version']}\n"
 
 

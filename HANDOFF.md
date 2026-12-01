@@ -11,6 +11,42 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-11-30 — install: fixes from a clean-machine quickstart test (plugin 0.24.24)
+
+**What changed**
+
+- **Claude Code off `PATH`.** Claude Code's own installer puts `claude` in `~/.local/bin`
+  and on Windows leaves that directory off `PATH`. `synapse login` then found no CLI and
+  took the `settings.json` route, which needs two restarts. The client now also looks in
+  `~/.local/bin`, so the plugin installs through the CLI.
+- **First boot no longer crashes the pollers once.** The Postgres health check ran over
+  the unix socket and passed against the temporary server the image runs while it applies
+  the schema. The app services started, got "Connection refused" and restarted. The check
+  now goes over TCP, which answers only once the real server is up.
+- **The installer names the right next command.** It ended with "Now run: synapse login";
+  a server set up with `bootstrap` needs `synapse login --token`. It now prints that, and
+  plain `synapse login` for a server with sign-in.
+- `synapse --version` works, the same as `synapse version`.
+- `docs/install.md`: the verify step's wait is up to about 6 minutes, the Windows first
+  build takes 8 to 20 minutes, the Claude Code `settings.json` route is described, and
+  troubleshooting covers `docker compose up` over SSH on Windows.
+
+**What to do on each machine**
+
+- `synapse update`. Nothing else. An existing server keeps its running Postgres; the new
+  health check applies the next time the stack is recreated from `compose.yml`.
+
+**Proven**
+
+- The quickstart ran as written on a fresh Ubuntu 24.04 VM and a reset Windows 11 VM, from
+  an anonymous clone: install, verify step, and a new Claude Code session that recalled an
+  earlier one. A first boot of the bundled Postgres with the new check turned healthy only
+  after TCP answered.
+
+**Open**
+
+- The Claude Code fix and the health check were not re-run on Windows after the change.
+
 ## 2026-11-16 — hermes: a turn that grows is uploaded once (plugin 0.24.23)
 
 **What changed**
