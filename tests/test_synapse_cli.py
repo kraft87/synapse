@@ -1055,7 +1055,10 @@ def test_a_claude_cli_off_path_is_found_where_its_installer_puts_it(monkeypatch)
     _write_home({"url": _URL, "token": _DEVICE})
     harness = _load("harness")
     monkeypatch.setattr(harness.shutil, "which", lambda _name: None)
-    native = Path(os.environ["HOME"]) / ".local" / "bin" / "claude"
+    # "~" is USERPROFILE on Windows, where the installer's file is claude.exe.
+    monkeypatch.setenv("USERPROFILE", os.environ["HOME"])
+    name = "claude.exe" if os.name == "nt" else "claude"
+    native = Path(os.environ["HOME"]) / ".local" / "bin" / name
     native.parent.mkdir(parents=True)
     native.write_text("#!/bin/sh\n", encoding="utf-8")
     native.chmod(0o755)
