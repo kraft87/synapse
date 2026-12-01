@@ -89,7 +89,7 @@ docker compose up -d --build
 
 This builds the image from public bases (no registry auth), starts Postgres, the two pollers,
 the MCP server and the `dream` container, and applies the schema automatically on Postgres's
-first boot. On Windows with Docker Desktop the first build takes 8 to 20 minutes.
+first boot. On Windows with Docker Desktop the first build takes 7 to 20 minutes.
 
 If the default ports are taken, set `MCP_PORT` and/or `POSTGRES_HOST_PORT` in `.env` before
 starting. See [Ports and a second instance](#ports-and-a-second-instance).
