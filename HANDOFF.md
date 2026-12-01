@@ -28,13 +28,16 @@ default.
   plain `synapse login` for a server with sign-in.
 - `synapse --version` works, the same as `synapse version`.
 - `docs/install.md`: the verify step's wait is up to about 6 minutes, the Windows first
-  build takes 8 to 20 minutes, the Claude Code `settings.json` route is described, and
+  build takes 7 to 20 minutes, the Claude Code `settings.json` route is described, and
   troubleshooting covers `docker compose up` over SSH on Windows.
 
 **What to do on each machine**
 
-- `synapse update`. Nothing else. An existing server keeps its running Postgres; the new
-  health check applies the next time the stack is recreated from `compose.yml`.
+- `synapse update`.
+- On a server run from this repo's `compose.yml`: the next `docker compose up -d` recreates
+  the Postgres container once, because its health check changed. The data volume is kept;
+  expect a restart of a few seconds. A server with its own compose file is not affected
+  until that file takes the same change.
 
 **Proven**
 
@@ -46,6 +49,8 @@ default.
 **Open**
 
 - The Claude Code fix and the health check were not re-run on Windows after the change.
+  The health check waits up to about 4 minutes for a first boot (180 s grace, then 5
+  tries); first-boot time on Windows was not measured.
 
 ## 2026-11-16 — hermes: a turn that grows is uploaded once (plugin 0.24.23)
 
