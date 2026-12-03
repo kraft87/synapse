@@ -31,16 +31,26 @@ def wipe(conn) -> None:
     clear_surfaces(conn)
 
 
-def add_episode(conn, project, content, audience=None, surface_id=None, session_id=None, seq=1):
+def add_episode(
+    conn,
+    project,
+    content,
+    audience=None,
+    surface_id=None,
+    session_id=None,
+    seq=1,
+    human_turn=None,
+):
     return conn.execute(
-        "INSERT INTO episodes (session_id, sequence, project, content, surface_id, audience, "
-        "  label_version, label_model) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        "INSERT INTO episodes (session_id, sequence, project, content, human_turn, surface_id, "
+        "  audience, label_version, label_model) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
         (
             session_id or f"lr-{uuid.uuid4().hex[:8]}",
             seq,
             project,
             content,
+            human_turn,
             surface_id,
             audience,
             1 if audience else None,
@@ -73,12 +83,37 @@ def add_pref(conn, pref, project, audience=None, retired=False):
     ).fetchone()[0]
 
 
-def add_note(conn, hook, project, audience, type_="project"):
+def add_note(
+    conn, hook, project, audience, type_="project", content="same", source=None, body="body"
+):
+    """A note with stored ``audience``. ``content`` is the verdict on its text (schema
+    074): by default the same as the audience, as if the labeller agreed; None leaves it
+    unclassified. ``source`` is ``audience_source`` (None on rows older than 074)."""
+    verdict = audience if content == "same" else content
     return conn.execute(
-        "INSERT INTO notes (owner_id, project, type, hook, body, audience) "
-        "VALUES ('default', %s, %s, %s, 'body', %s) RETURNING id",
-        (project, type_, hook, audience),
+        "INSERT INTO notes (owner_id, project, type, hook, body, audience, content_audience, "
+        "  label_version, label_model, audience_source) "
+        "VALUES ('default', %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (
+            project,
+            type_,
+            hook,
+            body,
+            audience,
+            verdict,
+            1 if verdict else None,
+            "test-model" if verdict else None,
+            source,
+        ),
     ).fetchone()[0]
+
+
+def note_label(conn, note_id):
+    return conn.execute(
+        "SELECT content_audience, label_version, label_model, audience_source "
+        "FROM notes WHERE id = %s",
+        (note_id,),
+    ).fetchone()
 
 
 def add_fact(conn, uid, text, ep, audience):
@@ -99,7 +134,6 @@ def label_of(conn, table, row_id):
 
 
 def seed_corpus(conn) -> dict[str, dict[str, int]]:
-    """Every kind of item in each state that matters. Keys name the state."""
     """Every kind of item in each state that matters. Keys name the state."""
     eps = {
         "safe": add_episode(conn, WORK, "widget safe turn", "work-safe"),

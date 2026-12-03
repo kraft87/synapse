@@ -34,16 +34,42 @@ default.
   `SYNAPSE_EPISODE_AUDIENCE_BATCH` / `_CALLS` / `_WORKERS`.
 - With the switch on, a note's label no longer follows credential scopes (rule 3 of the
   audience precedence is off), so widening one scope cannot relabel later notes.
+- **Notes are labelled from their text** (schema 074). `notes.content_audience` holds the
+  classifier's verdict on hook and body; `notes.audience_source` says whether the stored
+  audience was passed to `remember` (`explicit`) or derived. With the switch on, a
+  stated audience decides and otherwise the verdict does; no verdict is no serve.
+  `notes.audience` is not rewritten, so with the switch off nothing changes. Rows older
+  than 074 are treated as derived, because nothing recorded which ones were stated.
+- With the switch on, a work-safe credential's `remember` is reconciled only against
+  notes it could be served, and a mint or enroll without stated projects gets an empty
+  scope (off: it inherits, as before).
+- **The labeller cannot be stalled by one text.** A turn or note that breaks every call
+  gets a strike per cycle, is tried alone after three, and is written `personal` only
+  when a probe call before and after it succeeds. An outage labels nothing.
+- Every window of a turn starts with the request the turn answers. A label from an older
+  prompt version is pending again (and stays served as it is until relabelled).
+- Schema 072 no longer creates an index on the label column, runs each VALIDATE as its
+  own statement, and sets a `lock_timeout` of 5 seconds. If it stops on the timeout, run
+  it again.
 
 **What to do**
 
 1. Let the image deploy. Nothing is served differently: the switch is off.
-2. Apply `schema/072_audience_labels.sql`, then `schema/073_work_safe_trust.sql`
-   (`scripts/apply_schema.sh`). Image first, then the files. Both are optional for boot.
-3. Watch `synapse-admin labels` (run it in the poller's container). To go faster, raise
-   the poller knobs or run `synapse-admin labels --run --workers 4` there.
-4. When nothing is pending, set `SYNAPSE_SERVE_LABELLED=1` on the MCP server.
-5. Only then mint a work-safe credential for a harness that sends what it reads outside
+2. Apply `schema/072_audience_labels.sql`, `schema/073_work_safe_trust.sql` and
+   `schema/074_note_content_label.sql` (`scripts/apply_schema.sh`). Image first, then the
+   files. All three are optional for boot.
+3. Run `synapse-admin labels --run --workers 8` in the poller's container. The poller's
+   own defaults would need more than a week for the existing store. Estimate, not
+   measured: 420,000 windows, 10,500 calls, 120 million input tokens, 4 to 11 hours. The
+   model is `SYNAPSE_EPISODE_AUDIENCE_MODEL`, else `SYNAPSE_LLM_MODEL`, else Haiku 4.5.
+   The run can be stopped and started again.
+4. Run `VACUUM (ANALYZE) episodes` when it is done. Each label write added one entry to
+   every index of `episodes`.
+5. If a note's audience was reviewed by hand and must not follow the classifier, state it
+   again: `remember(..., audience=...)`.
+6. When `synapse-admin labels` shows nothing pending, set `SYNAPSE_SERVE_LABELLED=1` on
+   the MCP server and in the environment where `synapse-admin mint` runs.
+7. Only then mint a work-safe credential for a harness that sends what it reads outside
    your control, with its projects stated (`synapse-admin mint <label> --projects <p>`).
 
 **What was proven**
@@ -54,19 +80,25 @@ default.
 - With the switch on, a credential scoped to one project is served no item that is
   labelled personal or not labelled, on recall, full turns, fetch, session fetch, board
   counts, timeline, preferences, notes and facts; `*` serves by label alone.
+- With the switch on, a note is served by its stated audience or else by the verdict on
+  its text, and a work-safe write is matched against no note outside that set. With the
+  switch off the note statements name no 074 column.
+- No recall or fetch path reads `chunks` or `session_summaries`; the two generic search
+  legs are only called for `episodes` and now refuse any other table under the rule.
 - Local scratch Postgres only. Nothing was applied to or read from production.
 
 **Still open**
 
-- Notes are not labelled from their text: a `work-safe` note of an in-scope project is
-  served as labelled. A demote-only content check for notes is the follow-up.
-- With the switch on, a note written on a full-trust machine is `personal` unless
-  `remember` is given `audience`.
-- A work-safe credential's `remember` is reconciled against `work-safe` notes of every
-  project, not only its scope.
-- The cost and duration of labelling the existing store are not measured; the classifier's
-  agreement on whole-turn windows is not measured either (the rules are the fact
-  labeller's, measured on single facts).
+- With the switch on, a note is not served to any work-safe credential between a write
+  (or an edit) and the poller's next labelling cycle, the writer included.
+- The cost and duration of labelling the existing store are estimates. The classifier's
+  agreement on whole-turn windows is not measured (the rules are the fact labeller's,
+  measured on single facts).
+- A label write is not a HOT update on a full table page, with or without an index on
+  the label (measured on a scratch database). The cost is index growth during the
+  backfill, which the VACUUM in step 4 makes reusable.
+- Timeline events and preferences have no strike count: a run of rows that all break
+  calls ends that stage's cycle each time.
 - The old serving path and the `restricted` spelling are removed in a later release.
 
 ## 2026-11-16 — hermes: a turn that grows is uploaded once (plugin 0.24.23)

@@ -39,6 +39,7 @@ from ingestion.db_notes import select_board_notes  # noqa: E402
 from ingestion.surfaces import (  # noqa: E402
     FULL_TRUST,
     LABELS_PROBE,
+    NOTE_LABEL_PROBE,
     OWN_SURFACE_PROBE,
     TRUST_RENAME_PROBE,
     UNKNOWN_SURFACE,
@@ -82,7 +83,7 @@ _EMPTY = SurfaceTrust(surface_id="dev-empty", known=True, credential_bound=True)
 @pytest.fixture()
 def clean(conn):
     def _reset():
-        for probe in (LABELS_PROBE, OWN_SURFACE_PROBE, TRUST_RENAME_PROBE):
+        for probe in (LABELS_PROBE, NOTE_LABEL_PROBE, OWN_SURFACE_PROBE, TRUST_RENAME_PROBE):
             probe.reset()
 
     wipe(conn)
@@ -474,6 +475,9 @@ def test_a_scoped_work_safe_credential_is_served_no_personal_item_on_any_path(cl
         add_note(clean, f"{marker} offer note", WORK, "personal"),
         add_note(clean, f"{marker} global note", None, "work-safe", "user"),
         add_note(clean, f"{marker} other project note", "career", "work-safe"),
+        # Stored work-safe by a rule (the device, the project), but the text is not.
+        add_note(clean, f"{marker} in a work project note", WORK, "work-safe", content="personal"),
+        add_note(clean, f"{marker} unclassified note", WORK, "work-safe", content=None),
     ]
     add_fact(clean, "k-safe", "widget build uses the new cache", safe_ep, "work-safe")
     add_fact(clean, "k-personal", f"widget {marker} salary fact", safe_ep, "personal")

@@ -34,19 +34,22 @@ from ingestion import audience_labels, surface_admin  # noqa: E402
 from ingestion import episode_audience as ea  # noqa: E402
 from ingestion import fact_audience as fa  # noqa: E402
 from ingestion import item_audience as ia  # noqa: E402
+from ingestion import note_audience as na  # noqa: E402
 from ingestion.db import Database  # noqa: E402
-from ingestion.llm_client import LLMHTTPError, UsageLimitError  # noqa: E402
+from ingestion.llm_client import LLMHTTPError, UsageLimitError, stage_model  # noqa: E402
 from ingestion.models import Episode  # noqa: E402
 from ingestion.poller import Poller  # noqa: E402
-from ingestion.surfaces import LABELS_PROBE, OWN_SURFACE_PROBE  # noqa: E402
+from ingestion.surfaces import LABELS_PROBE, NOTE_LABEL_PROBE, OWN_SURFACE_PROBE  # noqa: E402
 from tests.helpers.labels import (  # noqa: E402
     WORK,
     Judge,
     add_episode,
     add_event,
     add_fact,
+    add_note,
     add_pref,
     label_of,
+    note_label,
     seed_corpus,
     wipe,
 )
@@ -58,7 +61,7 @@ _SCHEMA = Path(__file__).resolve().parent.parent / "schema"
 @pytest.fixture()
 def clean(conn):
     def _reset():
-        for probe in (LABELS_PROBE, OWN_SURFACE_PROBE):
+        for probe in (LABELS_PROBE, NOTE_LABEL_PROBE, OWN_SURFACE_PROBE):
             probe.reset()
 
     wipe(conn)
@@ -500,3 +503,192 @@ def test_the_admin_readout_says_what_is_pending(corpus, db_url, capsys):
             c.execute(f"UPDATE {table} SET audience = 'personal' WHERE audience IS NULL")
     assert surface_admin.main(["--db-url", db_url, "labels"]) == 0
     assert "pending=0" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# A turn that keeps breaking calls, a new prompt version, the request lead, no index
+# ---------------------------------------------------------------------------
+
+#: Six windows, and every one of them breaks the call it is in.
+_POISON_TURN = " ".join(["POISON"] * 500)
+
+
+def _cycle(db_url):
+    return ea.label_pending(_connect(db_url), object(), batch=4, calls=4, model="m1")
+
+
+def test_a_turn_that_breaks_every_call_is_tried_alone_after_three_cycles(
+    reader, db_url, monkeypatch
+):
+    """It is the newest pending turn, so every cycle starts with it and stops there. The
+    strikes take it out of the way, and alone it is shown to be the cause."""
+    good = [add_episode(reader, WORK, f"turn {i}") for i in range(3)]
+    bad = add_episode(reader, WORK, _POISON_TURN)
+    assert len(ea.windows(_POISON_TURN)) == 6
+    monkeypatch.setattr(fa, "structured_call", Judge(poison="POISON"))
+    for n in range(1, ea.STRIKE_LIMIT + 1):
+        stats = _cycle(db_url)
+        assert stats.stopped == "classifier failing" and not stats.labelled
+        assert label_of(reader, "episodes", bad) == (None, None, f"|failed:{n}")
+        assert all(label_of(reader, "episodes", i) == (None, None, None) for i in good)
+    stats = _cycle(db_url)
+    assert not stats.stopped
+    assert stats.labelled == {"work-safe": 3, "personal/error": 1}
+    assert label_of(reader, "episodes", bad) == ("personal", ea.LABEL_VERSION, "error:m1")
+    assert all(label_of(reader, "episodes", i)[0] == "work-safe" for i in good)
+
+
+def test_an_outage_never_labels_a_suspect(reader, db_url, monkeypatch):
+    suspect = add_episode(reader, WORK, "an ordinary turn")
+    reader.execute("UPDATE episodes SET label_model = '|failed:3' WHERE id = %s", (suspect,))
+    # The backend is down: the probe before the turn fails.
+    monkeypatch.setattr(fa, "structured_call", Judge(fail=LLMHTTPError("HTTP 503")))
+    assert _cycle(db_url).stopped == "classifier failing"
+    assert label_of(reader, "episodes", suspect) == (None, None, "|failed:3")
+    # It goes down after the first probe: the turn fails, and so does the probe after it.
+    dying = Judge(fail=LLMHTTPError("HTTP 503"), fail_after=1)
+    monkeypatch.setattr(fa, "structured_call", dying)
+    stats = _cycle(db_url)
+    assert stats.stopped == "classifier failing" and not stats.labelled and dying.calls > 2
+    assert label_of(reader, "episodes", suspect) == (None, None, "|failed:3")
+    # It is back: the suspect was never the cause, and gets an ordinary label.
+    monkeypatch.setattr(fa, "structured_call", Judge())
+    assert _cycle(db_url).labelled == {"work-safe": 1}
+    assert label_of(reader, "episodes", suspect) == ("work-safe", ea.LABEL_VERSION, "m1")
+
+
+def test_the_backfill_loop_gets_past_a_turn_that_breaks_calls(clean, db_url, monkeypatch):
+    good = [add_episode(clean, WORK, f"turn {i}") for i in range(3)]
+    bad = add_episode(clean, WORK, _POISON_TURN)
+    monkeypatch.setattr(fa, "structured_call", Judge(poison="POISON"))
+    said: list[str] = []
+    done = audience_labels.run(
+        _connect(db_url), lambda: object(), workers=1, batch=4, report=said.append, key=db_url
+    )
+    assert done is True and len(said) == ea.STRIKE_LIMIT + 2
+    assert label_of(clean, "episodes", bad)[::2] == ("personal", "error:" + stage_model(ea.STAGE))
+    assert all(label_of(clean, "episodes", i)[0] == "work-safe" for i in good)
+
+
+def test_the_backfill_loop_gives_up_on_an_outage_with_nothing_labelled(clean, db_url, monkeypatch):
+    ids = [add_episode(clean, WORK, f"turn {i}") for i in range(3)]
+    monkeypatch.setattr(fa, "structured_call", Judge(fail=LLMHTTPError("HTTP 503")))
+    said: list[str] = []
+    done = audience_labels.run(
+        _connect(db_url), lambda: object(), workers=1, report=said.append, key=db_url
+    )
+    assert done is False and len(said) == ea.STRIKE_LIMIT + 2
+    assert all(label_of(clean, "episodes", i)[0] is None for i in ids)
+
+
+def test_the_backfill_holds_batch_and_workers_to_the_stage_limits(clean, db_url, monkeypatch):
+    seen: dict[str, int] = {}
+
+    def _episodes(connect, llm, **kw):
+        if "workers" in kw:  # the episodes; notes go through the same function
+            seen.update(batch=kw["batch"], workers=kw["workers"])
+        return ea.LabelStats()
+
+    def _facts(connect, llm, **kw):
+        seen["fact_batch"] = kw["batch"]
+        return fa.LabelStats()
+
+    monkeypatch.setattr(ea, "label_pending", _episodes)
+    monkeypatch.setattr(fa, "label_pending", _facts)
+    audience_labels.run(
+        _connect(db_url),
+        lambda: object(),
+        workers=10**6,
+        batch=10**6,
+        max_rounds=1,
+        report=lambda s: None,
+        key=db_url,
+    )
+    assert seen == {"batch": ea.MAX_BATCH, "workers": ea.MAX_WORKERS, "fact_batch": fa.MAX_BATCH}
+    # The stage clamps for itself too: a caller cannot ask for a larger call.
+    add_episode(clean, WORK, "a turn")
+    monkeypatch.undo()
+    monkeypatch.setattr(fa, "structured_call", Judge())
+    assert ea.label_pending(_connect(db_url), object(), batch=10**6, force=True).labelled
+
+
+def test_every_window_of_a_turn_carries_its_request(reader, db_url, judge):
+    filler = " ".join(f"line{i}" for i in range(400))
+    add_episode(reader, WORK, filler, human_turn="summarise  the\nbuild log")
+    ea.label_pending(_connect(db_url), object(), calls=10)
+    assert len(judge.seen) > 2
+    assert all(line.startswith("[user asked: summarise the build log] ") for line in judge.seen)
+
+
+def test_a_private_request_makes_every_window_of_its_turn_private(reader, db_url, judge):
+    filler = " ".join(f"line{i}" for i in range(400))
+    ep = add_episode(reader, WORK, filler, human_turn="look up my SECRET thing")
+    ea.label_pending(_connect(db_url), object(), calls=10)
+    assert label_of(reader, "episodes", ep)[0] == "personal"
+
+
+def test_a_new_prompt_version_makes_old_labels_pending_again(reader, db_url, judge, monkeypatch):
+    ep = add_episode(reader, WORK, "a SECRET turn", "work-safe")
+    copied = add_event(reader, "an event", WORK, "work-safe", source_ref=f"ep:{ep}")
+    reader.execute(
+        "UPDATE timeline_events SET label_version = 0, label_model = 'episode' WHERE id = %s",
+        (copied,),
+    )
+    own = add_event(reader, "a SECRET event", WORK, "work-safe")
+    pref = add_pref(reader, "a SECRET preference", WORK, "work-safe")
+    reader.execute("UPDATE timeline_events SET label_version = 1 WHERE id = %s", (own,))
+    reader.execute("UPDATE preferences SET label_version = 1 WHERE id = %s", (pref,))
+    note = add_note(reader, "a SECRET note", WORK, "work-safe")
+    stated = add_note(reader, "stated SECRET note", WORK, "work-safe", source="explicit")
+
+    def _run_all():
+        return [
+            ea.label_pending(_connect(db_url), object(), model="m2"),
+            na.label_pending(_connect(db_url), object(), model="m2"),
+            ia.label_pending(_connect(db_url), object(), ia.TIMELINE, model="m2"),
+            ia.label_pending(_connect(db_url), object(), ia.PREFERENCES, model="m2"),
+        ]
+
+    assert all(not s.labelled for s in _run_all()) and judge.calls == 0  # all current
+    monkeypatch.setattr(ea, "LABEL_VERSION", 2)
+    monkeypatch.setattr(fa, "LABEL_VERSION", 2)
+    cov = _by_kind(db_url)
+    pending = {k: cov[k].pending for k in ("episodes", "timeline", "preferences", "notes")}
+    assert pending == {"episodes": 1, "timeline": 1, "preferences": 1, "notes": 1}
+    # Until it is relabelled an item is served as it was.
+    assert label_of(reader, "episodes", ep) == ("work-safe", 1, "test-model")
+
+    _run_all()
+    assert label_of(reader, "episodes", ep) == ("personal", 2, "m2")
+    assert label_of(reader, "timeline_events", copied) == ("personal", 0, "episode")
+    assert label_of(reader, "timeline_events", own) == ("personal", 2, "m2")
+    assert label_of(reader, "preferences", pref) == ("personal", 2, "m2")
+    assert note_label(reader, note)[:3] == ("personal", 2, "m2")
+    assert note_label(reader, stated)[:3] == ("work-safe", 1, "test-model")  # stated: not sent
+    cov = _by_kind(db_url)
+    assert all(cov[k].pending == 0 for k in ("episodes", "timeline", "preferences", "notes"))
+    calls = judge.calls
+    assert all(not s.labelled for s in _run_all()) and judge.calls == calls
+
+
+def test_a_strike_on_a_label_that_is_being_replaced_leaves_the_label(reader, db_url, monkeypatch):
+    ep = add_episode(reader, WORK, _POISON_TURN, "work-safe")
+    monkeypatch.setattr(ea, "LABEL_VERSION", 2)
+    monkeypatch.setattr(fa, "structured_call", Judge(poison="POISON"))
+    assert _cycle(db_url).stopped == "classifier failing"
+    assert label_of(reader, "episodes", ep) == ("work-safe", 1, "test-model|failed:1")
+    _cycle(db_url)
+    assert label_of(reader, "episodes", ep) == ("work-safe", 1, "test-model|failed:2")
+
+
+def test_no_index_holds_a_label_column_so_a_label_write_can_be_a_hot_update(clean):
+    rows = clean.execute(
+        "SELECT tablename, indexdef FROM pg_indexes "
+        "WHERE tablename IN ('episodes', 'timeline_events', 'preferences', 'notes')"
+    ).fetchall()
+    assert rows
+    for table, indexdef in rows:
+        names = ("label_version", "label_model", "content_audience", "audience_source")
+        if table != "notes":  # notes.audience is schema 053's and is not written by a labeller
+            names += ("audience",)
+        assert not any(n in indexdef for n in names), indexdef

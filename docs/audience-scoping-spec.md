@@ -152,20 +152,51 @@ then relabel every later note of that project for all credentials. With the swit
 rule 3 is off: a note is `work-safe` only when `remember` is told so (rule 1) or a
 work-safe credential wrote it (rule 2). With the switch off, rule 3 works as before.
 
+**Notes under the label rule (schema 074).** `notes.audience` is not a statement about
+the text unless the user made it: rule 2 (the writing device) and rule 3 and the 053
+backfill (the project) filled it without reading the note. So the rule does not test it
+directly.
+
+- `notes.content_audience` / `label_version` / `label_model`: the verdict of the episode
+  classifier on hook and body (`ingestion/note_audience.py`, the episode labeller on
+  another table). A trigger clears it when hook or body is rewritten.
+- `notes.audience_source`: `explicit` when `audience` was passed to `remember()`,
+  `derived` otherwise. NULL on rows older than 074, read as derived: no stored evidence
+  says which rows were stated (the audience backfill script applied reviewed proposals
+  without marking them, `notes_history` records that an audience changed and not who
+  decided, and the remember metrics record the audience and not whether it was passed).
+- The served label is `CASE WHEN audience_source = 'explicit' THEN audience ELSE
+  content_audience END` (`surfaces.NOTE_LABEL_SQL`). A stated audience wins over the
+  classifier in both directions; anything else follows the text; no verdict is no serve.
+- `notes.audience` itself is never rewritten by the labeller, so with the switch off
+  every caller is served what it was served before, and the switch can be turned off
+  again.
+- A restatement that passes `audience` makes the note's audience stated. One that does
+  not keeps the stored audience and its source (the existing rule: rephrasing never
+  reclassifies).
+- `notes_history` gains `audience_source`, so an old version shows whether its audience
+  was stated. The verdict is not kept there (it is a function of the text the row
+  holds), and writing a verdict adds no history row.
+
+**The write side under the label rule.** A work-safe credential's `remember` is matched
+with its notes filter (`SurfaceTrust.audience_filter`, a `ScopedAudience`), so only
+notes it could be served are candidates for the confirm call, an update or a
+retirement. With the switch off the match is the `work-safe` tier, as before.
+
+**Mint under the label rule.** A mint or enroll without stated projects gets an empty
+scope. Inheriting the other credentials' union stays the behaviour with the switch off.
+
 **Open points.**
 
-- *Notes are not labelled from their text.* Existing `work-safe` notes carry labels from
-  rule 3 and the 053 backfill, which looked at project, not content. Under the label rule
-  the project test narrows them to the credential's scope, but a `work-safe` note of an
-  in-scope project is served as it is. A content check for notes (the same classifier,
-  demote-only) is the follow-up before a harness credential gets a wide scope.
-- *With the switch on, a note from a full-trust machine is `personal` unless `remember` is
-  given `audience`.* The work board stops gaining notes written at home about work
-  projects. The same follow-up fixes it.
-- *The write side is not scoped.* A work-safe credential's `remember` is reconciled
-  against every `work-safe` note, not only those of its projects, so it can update or
-  retire one outside its scope and learn from the outcome that a similar note exists. No
-  note text is returned.
+- *A note is not served between a write and its classification.* That holds for the
+  credential that wrote it too. The poller's next maintenance cycle closes the gap.
+- *An explicit audience from a work-safe credential is trusted.* Such a credential can
+  pass `audience="work-safe"` on its own note and other work-safe credentials with the
+  project in scope are served it unclassified. It could already write work-safe notes
+  (rule 2); the text is its own.
+- *Timeline events and preferences that break every call* still end their stage's cycle
+  each time (they are one line each, so one bad row is isolated by the split in the same
+  cycle; the stall needs a run of bad rows). Only episodes and notes have strikes.
 - *Skills.* `/skills/*` matches project names literally, so the `*` scope is served no
   project skill.
 

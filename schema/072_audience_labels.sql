@@ -23,9 +23,17 @@
 -- the labeller sees the new text before anything is served under the old label. A
 -- statement that does not set the text column never fires them.
 --
--- episodes_audience_pending_idx is how the labeller finds unlabelled episodes without
--- reading the table. It makes the labelling UPDATE a non-HOT update (the column is in the
--- index predicate), so each labelled episode gets new index entries once.
+-- No index holds a label column, on purpose. An index on (or filtered by) `audience`
+-- would make every labelling UPDATE a non-HOT update: a new entry in every index of
+-- `episodes`, the BM25 and HNSW ones included, for each of the store's episodes. The
+-- labeller finds its work by walking the primary key backwards, and the label rule tests
+-- the column on the heap row (the BM25 leg's filter is a heap check too).
+--
+-- Locks: every statement that takes ACCESS EXCLUSIVE is a catalog-only change, and
+-- lock_timeout makes it give up, rather than queue ahead of every reader, when a long
+-- transaction holds the table. Re-run the file then. Each VALIDATE is a statement of its
+-- own, so the scan runs after the ADD's lock is released, under a lock writers do not
+-- wait on.
 --
 -- Deploy order: the image may ship before this file is applied. The poller's labellers
 -- probe for the columns (ingestion/surfaces.LABELS_PROBE) and do nothing until they
@@ -33,6 +41,8 @@
 -- start a build on a database behind only by this file:
 -- schema-check: optional
 -- Every statement is guarded, so a re-run is a no-op. The column adds are catalog-only.
+
+SET lock_timeout = '5s';
 
 ALTER TABLE episodes
     ADD COLUMN IF NOT EXISTS audience      TEXT,
@@ -47,8 +57,7 @@ ALTER TABLE preferences
     ADD COLUMN IF NOT EXISTS label_version SMALLINT,
     ADD COLUMN IF NOT EXISTS label_model   TEXT;
 
--- NOT VALID, then VALIDATE: the ADD takes its exclusive lock only for the catalog
--- change; the scan runs under SHARE UPDATE EXCLUSIVE, which writers do not wait on.
+-- NOT VALID here (one short transaction), VALIDATE below (one statement per table).
 DO $$
 DECLARE
     t TEXT;
@@ -61,13 +70,12 @@ BEGIN
         EXCEPTION
             WHEN duplicate_object THEN NULL;
         END;
-        EXECUTE format('ALTER TABLE %I VALIDATE CONSTRAINT %I', t, t || '_audience_chk');
     END LOOP;
 END
 $$;
-
-CREATE INDEX IF NOT EXISTS episodes_audience_pending_idx
-    ON episodes (id) WHERE audience IS NULL;
+ALTER TABLE episodes        VALIDATE CONSTRAINT episodes_audience_chk;
+ALTER TABLE timeline_events VALIDATE CONSTRAINT timeline_events_audience_chk;
+ALTER TABLE preferences     VALIDATE CONSTRAINT preferences_audience_chk;
 
 -- A rewritten text is an unlabelled text.
 CREATE OR REPLACE FUNCTION episodes_audience_reset_trg()
@@ -111,3 +119,5 @@ DROP TRIGGER IF EXISTS preferences_audience_reset ON preferences;
 CREATE TRIGGER preferences_audience_reset
     BEFORE UPDATE OF pref ON preferences
     FOR EACH ROW EXECUTE FUNCTION preferences_audience_reset_trg();
+
+RESET lock_timeout;

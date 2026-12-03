@@ -19,6 +19,7 @@ from ingestion import surfaces
 from ingestion.surfaces import (
     ALL_PROJECTS,
     FULL_TRUST,
+    NOTE_LABEL_SQL,
     UNKNOWN_SURFACE,
     LabelledAllowlist,
     ScopedAudience,
@@ -161,7 +162,7 @@ def test_on_every_project_leaves_the_label_alone_to_decide(on):
         "(audience = 'work-safe' OR surface_id = %s)",
         ["dev-e"],
     )
-    assert note_scope_sql(_EVERY.audience_filter) == (["audience = %s"], ["work-safe"])
+    assert note_scope_sql(_EVERY.audience_filter) == ([f"{NOTE_LABEL_SQL} = %s"], ["work-safe"])
 
 
 def test_on_an_empty_scope_is_nothing_not_everything(on):
@@ -171,7 +172,7 @@ def test_on_an_empty_scope_is_nothing_not_everything(on):
         [[]],
     )
     assert note_scope_sql(none.audience_filter) == (
-        ["audience = %s", "project = ANY(%s)"],
+        [f"{NOTE_LABEL_SQL} = %s", "project = ANY(%s)"],
         ["work-safe", []],
     )
     # An unknown caller is the same empty scope.
@@ -181,9 +182,33 @@ def test_on_an_empty_scope_is_nothing_not_everything(on):
 
 def test_on_a_note_needs_the_tier_and_the_project(on):
     assert note_scope_sql(_WORK.audience_filter) == (
-        ["audience = %s", "project = ANY(%s)"],
+        [f"{NOTE_LABEL_SQL} = %s", "project = ANY(%s)"],
         ["work-safe", ["alpha", "beta"]],
     )
+
+
+def test_on_a_note_whose_audience_was_not_stated_is_served_by_its_text():
+    assert "audience_source = 'explicit' THEN audience ELSE content_audience" in NOTE_LABEL_SQL
+
+
+def test_on_a_search_leg_over_any_table_but_episodes_serves_nothing(on):
+    """Chunks and summaries hold episode text and carry no label. No read path searches
+    them today; the generic legs refuse, so one cannot be added by passing a table name."""
+    from mcp_server.recall_episode_search import RecallEpisodeSearchMixin
+
+    class _Legs(RecallEpisodeSearchMixin):
+        _db_url = ""
+
+        def _pg(self):
+            raise AssertionError("no statement may run")
+
+        def _settings(self):
+            return {}
+
+    allowed = _WORK.project_filter
+    assert isinstance(allowed, LabelledAllowlist)
+    assert _Legs()._bm25_table("chunks", "widget", None, 5, "chunk", None, allowed) == []
+    assert _Legs()._vector_table("chunks", "[0]", None, 5, "chunk", None, allowed) == []
 
 
 @pytest.mark.parametrize("fact_audience", [True, False])

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from ingestion.bm25_sql import bm25_filter
 from ingestion.surfaces import (
     OWN_SURFACE_PROBE,
+    LabelledAllowlist,
     SurfaceTrust,
     episode_scope_sql,
     own_surface_if_ready,
@@ -81,6 +82,8 @@ class RecallEpisodeSearchMixin:
         # legs' sanitize-then-empty check.
         if not any(c.isalnum() for c in query):
             return []
+        if table != "episodes" and isinstance(allowed_projects, LabelledAllowlist):
+            return []  # the label rule: only episodes carry the label it tests
         ts = self._ts_col(table)
         extra = self._extra_cols(table)
         where: list[str] = []  # one heap filter after the match (bm25_filter)
@@ -150,6 +153,8 @@ class RecallEpisodeSearchMixin:
         own_surface: str | None = None,
     ) -> list[dict[str, Any]]:
         settings = self._settings()
+        if table != "episodes" and isinstance(allowed_projects, LabelledAllowlist):
+            return []  # the label rule: only episodes carry the label it tests
         ts = self._ts_col(table)
         extra = self._extra_cols(table)
         # Distance is computed over halfvec(N), NOT vector(N). The default embeddings are

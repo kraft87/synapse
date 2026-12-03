@@ -7,7 +7,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ingestion.db_connection import _EMBED_DIMS, DatabaseConnection, _vector_literal
-from ingestion.surfaces import note_scope_sql
+from ingestion.surfaces import EXPLICIT_SOURCE, NOTE_LABEL_PROBE, note_scope_sql
 
 
 class NoteStore(DatabaseConnection):
@@ -106,15 +106,42 @@ class NoteStore(DatabaseConnection):
         embed_model: str | None,
         source_ref: str | None,
         audience: str | None = None,
+        audience_source: str | None = None,
     ) -> int:
         """Append one live note. Returns the new row id. NULL embedding is allowed
         (keyless dev/test; dedup KNN simply skips such rows).
 
         ``audience=None`` leaves the column at its schema default ('personal') — the
         fail-closed tier. Callers that know better (remember(), the backfill apply)
-        pass it explicitly; see ingestion/surfaces.derive_audience for the rule."""
+        pass it explicitly; see ingestion/surfaces.derive_audience for the rule.
+
+        ``audience_source`` (schema 074) records whether that audience was stated
+        (``explicit``) or produced by a rule (``derived``). It is stored once the column
+        exists; before 074 the note is written as it always was."""
         vlit = _vector_literal(embedding)
         with self._conn() as conn:
+            if audience_source is not None and NOTE_LABEL_PROBE.ready(conn, self._url):
+                row = conn.execute(
+                    "INSERT INTO notes "  # nosec B608 — _EMBED_DIMS is a validated int, not user input
+                    "(owner_id, project, type, hook, body, embedding, embed_model, "
+                    " source_ref, audience, audience_source) "
+                    f"VALUES (%s,%s,%s,%s,%s,%s::halfvec({_EMBED_DIMS}),%s,%s,"
+                    "COALESCE(%s,'personal'),%s) RETURNING id",
+                    (
+                        owner_id,
+                        project,
+                        type,
+                        hook,
+                        body,
+                        vlit,
+                        embed_model if embedding is not None else None,
+                        source_ref,
+                        audience,
+                        audience_source,
+                    ),
+                ).fetchone()
+                assert row is not None, "INSERT ... RETURNING returned nothing"
+                return cast(int, row["id"])
             row = conn.execute(
                 "INSERT INTO notes "  # nosec B608 — _EMBED_DIMS is a validated int, not user input
                 "(owner_id, project, type, hook, body, embedding, embed_model, "
@@ -158,7 +185,12 @@ class NoteStore(DatabaseConnection):
         ``if_audience`` is the tier the caller READ on this note. When given, the write
         lands only if the note is still live and still in that tier, so a tier change (or
         a retirement) that happened after the read is never overwritten with text meant
-        for the other tier. The caller then writes the text as a note of its own."""
+        for the other tier. The caller then writes the text as a note of its own.
+
+        An ``audience`` given here is a stated one, so the note's ``audience_source``
+        becomes ``explicit`` (schema 074, once the column exists); a restatement without
+        one leaves the source as it is. The new text loses its content verdict either way
+        (074's trigger)."""
         vlit = _vector_literal(embedding)
         where = "id = %s"
         params: list[Any] = [
@@ -173,10 +205,15 @@ class NoteStore(DatabaseConnection):
             where += " AND audience = %s AND superseded_by IS NULL"
             params.append(if_audience)
         with self._conn() as conn:
+            stated = (
+                f", audience_source = '{EXPLICIT_SOURCE}'"
+                if audience is not None and NOTE_LABEL_PROBE.ready(conn, self._url)
+                else ""
+            )
             cur = conn.execute(
-                "UPDATE notes "  # nosec B608 — _EMBED_DIMS is a validated int; `where` is a literal with bound params
+                "UPDATE notes "  # nosec B608 — _EMBED_DIMS is a validated int; `stated` and `where` are literals with bound params
                 f"SET hook = %s, body = %s, embedding = %s::halfvec({_EMBED_DIMS}), "
-                "embed_model = %s, audience = COALESCE(%s, audience), updated_at = now() "
+                f"embed_model = %s, audience = COALESCE(%s, audience){stated}, updated_at = now() "
                 f"WHERE {where}",
                 params,
             )

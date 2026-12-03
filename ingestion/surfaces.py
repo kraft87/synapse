@@ -175,16 +175,31 @@ def all_projects(allowed_projects: list[str] | None) -> bool:
     return isinstance(allowed_projects, LabelledAllowlist) and allowed_projects.all_projects
 
 
+#: The label a note is served under with the label rule on (schema 074): the stored
+#: audience when it was stated on remember(), otherwise the classifier's verdict on the
+#: note's text. NULL (a derived audience on a text not classified yet) is never served.
+NOTE_LABEL_SQL = "(CASE WHEN audience_source = 'explicit' THEN audience ELSE content_audience END)"
+
+#: How a stored ``notes.audience`` came about (schema 074).
+EXPLICIT_SOURCE = "explicit"
+DERIVED_SOURCE = "derived"
+
+
 def note_scope_sql(audience: str | None) -> tuple[list[str], list[Any]]:
     """The notes predicate for a caller's ``audience`` filter, as (clauses, params) to AND
     into a statement over ``notes``. None (full trust) is no clause; a tier is
-    ``audience = %s``; a :class:`ScopedAudience` (the label rule) adds ``project = ANY(%s)``,
-    which a note with no project never passes, unless its scope is every project."""
+    ``audience = %s``, the stored column, as it always was. A :class:`ScopedAudience`
+    (the label rule) tests :data:`NOTE_LABEL_SQL` instead, so a note whose audience was
+    only derived is served by what its text says, and adds ``project = ANY(%s)``, which a
+    note with no project never passes, unless its scope is every project. On a database
+    without schema 074 that statement raises and the caller serves no note."""
     if audience is None:
         return [], []
-    clauses: list[str] = ["audience = %s"]
+    if not isinstance(audience, ScopedAudience):
+        return ["audience = %s"], [str(audience)]
+    clauses: list[str] = [f"{NOTE_LABEL_SQL} = %s"]
     params: list[Any] = [str(audience)]
-    if isinstance(audience, ScopedAudience) and not audience.all_projects:
+    if not audience.all_projects:
         clauses.append("project = ANY(%s)")
         params.append(list(audience.projects))
     return clauses, params
@@ -353,6 +368,17 @@ LABELS_PROBE = ColumnProbe(
     "  AND attname IN ('audience', 'label_version', 'label_model') "
     "HAVING count(*) = 9",
     "schema 072 (audience labels)",
+)
+
+#: Schema 074 adds ``notes.content_audience`` / ``label_version`` / ``label_model`` /
+#: ``audience_source``. The note writers and the note labeller ask this first; until the
+#: columns exist nothing records a source or a verdict.
+NOTE_LABEL_PROBE = ColumnProbe(
+    "SELECT 1 FROM pg_attribute "
+    "WHERE NOT attisdropped AND attrelid = to_regclass('notes') "
+    "  AND attname IN ('content_audience', 'label_version', 'label_model', 'audience_source') "
+    "HAVING count(*) = 4",
+    "schema 074 (note content label)",
 )
 
 #: Schema 073 lets ``surfaces.trust`` hold ``work-safe``. Until it is applied the CHECK
@@ -839,11 +865,12 @@ def mint_surface(
     CLIENTS, not for humans: the plugin's install prompt makes the person choose (and
     defaults to personal, the single-user common case), so an enrollment that arrives
     with no stated role came from a client that did not ask — and an unasked question
-    must not resolve to full access. A work-safe surface with no stated projects inherits
-    the union of what other approved work-safe surfaces already read (never the ``*``
-    scope); empty when there are none, which serves only what that device uploads itself
-    (schema 057). State the projects for a credential whose scope must not follow the
-    others'.
+    must not resolve to full access. With the label rule off, a work-safe surface with
+    no stated projects inherits the union of what other approved work-safe surfaces
+    already read (never the ``*`` scope; released clients rely on this); empty when there
+    are none, which serves only what that device uploads itself (schema 057). With the
+    rule on (:func:`serve_labelled`, read in THIS process) nothing is inherited: an
+    unstated scope is empty.
     """
     granted = normalize_trust(trust)
     explicit = (
@@ -857,9 +884,13 @@ def mint_surface(
             with conn.transaction():
                 projects: list[str] = []
                 if granted == WORK_SAFE_TRUST:
-                    projects = (
-                        explicit if explicit is not None else _approved_restricted_projects(conn)
-                    )
+                    if explicit is not None:
+                        projects = explicit
+                    elif not serve_labelled():
+                        projects = _approved_restricted_projects(conn)
+                    # Under the label rule an unstated scope is no project: inheriting was
+                    # a way to give a second work machine the first one's allowlist, and
+                    # it would hand a new credential a scope nobody chose for it.
                 surface = _insert_surface(
                     conn,
                     surface_id=_new_surface_id(),

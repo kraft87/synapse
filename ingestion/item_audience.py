@@ -19,7 +19,10 @@ with the fact prompt, on the fact stage's model, stamped with the fact prompt's 
   072's trigger clears the label on every rewrite.
 
 NULL means "not labelled yet" and is never served under the label rule. A write never
-replaces a label and applies only to the text that was read (an md5 travels with it).
+replaces a current label and applies only to the text that was read (an md5 travels with
+it). A label from an older prompt version (``label_version`` from 1 up to the fact
+prompt's version) is pending again and stays served as it is until relabelled; a
+timeline label copied from an episode follows that episode's label when it changes.
 The stage runs while an approved work-safe credential with a project scope exists, as
 the fact labeller does; ``synapse-admin labels --run`` labels regardless.
 """
@@ -34,6 +37,7 @@ from typing import Any
 from psycopg.rows import dict_row
 
 from ingestion import fact_audience as fa
+from ingestion.episode_audience import open_sql
 from ingestion.llm_client import UsageLimitError, stage_model
 from ingestion.surfaces import LABELS_PROBE
 
@@ -66,7 +70,9 @@ TIMELINE = Kind(
     "fact",
     # Not an event that is waiting for its source episode's label.
     "NOT (t.source_ref ~ " + _EP_REF + " AND EXISTS ("
-    "SELECT 1 FROM episodes e WHERE e.id = " + _EP_ID + " AND e.audience IS NULL))",
+    "SELECT 1 FROM episodes e WHERE e.id = " + _EP_ID + " AND e.audience IS NULL))"
+    # Nor one whose label is a copy of its episode's: that follows the episode.
+    " AND t.label_model IS DISTINCT FROM '" + EPISODE_MODEL + "'",
 )
 PREFERENCES = Kind("preference", "preferences", "pref", "t.t_invalid IS NULL")
 KINDS = (TIMELINE, PREFERENCES)
@@ -83,24 +89,40 @@ _FROM_EPISODE_SQL = (
     "   AND e.label_model <> 'empty'"
 )
 
+# An episode that was relabelled (a new prompt version) takes its events with it.
+_RESYNC_SQL = (
+    "UPDATE timeline_events t SET audience = e.audience "
+    "  FROM episodes e "
+    " WHERE t.label_model = '" + EPISODE_MODEL + "' AND t.source_ref ~ " + _EP_REF + " "
+    "   AND e.id = " + _EP_ID + " AND e.audience IS NOT NULL "
+    "   AND e.audience IS DISTINCT FROM t.audience "
+    "   AND e.label_model NOT LIKE 'error:%' AND e.label_model NOT LIKE 'oversize:%' "
+    "   AND e.label_model <> 'empty'"
+)
+
+
+def _open() -> str:
+    # No label, or one from an older version of the fact prompt.
+    return open_sql("t.audience", fa.LABEL_VERSION).replace("label_version", "t.label_version")
+
 
 def _pending_sql(kind: Kind) -> str:
     return (
         f"SELECT t.id, t.{kind.text} AS fact, md5(t.{kind.text}) AS digest "  # nosec B608 — Kind fields are module constants
-        f"FROM {kind.table} t WHERE t.audience IS NULL AND {kind.pending_where} "
+        f"FROM {kind.table} t WHERE {_open()} AND {kind.pending_where} "
         "ORDER BY t.id DESC LIMIT %s"
     )
 
 
 def _set_sql(kind: Kind) -> str:
-    # Never replaces a label, and never labels a text other than the one that was read.
+    # Never replaces a current label, and never labels a text other than the one read.
     # The statement does not set the text column, so 072's reset trigger does not fire.
     return (
         f"UPDATE {kind.table} t "  # nosec B608 — Kind fields are module constants
         "   SET audience = v.audience, label_version = %s, label_model = v.model "
         "  FROM unnest(%s::bigint[], %s::text[], %s::text[], %s::text[]) "
         "       AS v(id, audience, model, digest) "
-        f" WHERE t.id = v.id AND t.audience IS NULL AND md5(t.{kind.text}) = v.digest"
+        f" WHERE t.id = v.id AND {_open()} AND md5(t.{kind.text}) = v.digest"
     )
 
 
@@ -136,7 +158,8 @@ def enabled() -> bool:
 def from_episodes(conn: Any) -> int:
     """Give every unlabelled chat event the label of its source episode, where that
     episode has a classifier-backed label. Returns the events labelled."""
-    return int(conn.execute(_FROM_EPISODE_SQL).rowcount)
+    n = int(conn.execute(_FROM_EPISODE_SQL).rowcount)
+    return n + int(conn.execute(_RESYNC_SQL).rowcount)
 
 
 def pending(conn: Any, kind: Kind, limit: int) -> list[dict[str, Any]]:

@@ -93,6 +93,7 @@ class Poller:
         # Likewise for the episode, timeline and preference label stages (schema 072).
         self._episode_audience_paused_until = 0.0
         self._item_audience_paused_until = 0.0
+        self._note_audience_paused_until = 0.0
         self._extraction = extraction_pipeline
         # Per-THREAD (db, pipeline) builder for the concurrent drain path: Database
         # holds one non-autocommit connection whose commit/rollback would entangle
@@ -205,6 +206,32 @@ class Poller:
         )
         if stats.stopped:
             self._episode_audience_paused_until = time.monotonic() + _FACT_AUDIENCE_PAUSE_S
+            logger.warning("%s; pausing the stage %ds", stats.line(), _FACT_AUDIENCE_PAUSE_S)
+        n = sum(stats.labelled.values())
+        if n and not stats.stopped:
+            logger.info(stats.line())
+        return n
+
+    def label_note_audience(self) -> int:
+        """Give a bounded batch of notes a content label (schema 074): what the note's
+        text says, which the label rule serves a note by when its audience was not
+        stated. The same no-op conditions as the episode stage (before 074 instead of
+        072), with ``SYNAPSE_NOTE_AUDIENCE=0`` as its switch. Returns the number
+        labelled."""
+        from ingestion import episode_audience, note_audience
+
+        if self._audience_llm is None or not note_audience.enabled():
+            return 0
+        if time.monotonic() < self._note_audience_paused_until:
+            return 0
+        stats = note_audience.label_pending(
+            self._db._conn,
+            self._audience_llm,
+            batch=episode_audience.batch_from_env(),
+            calls=episode_audience.calls_from_env(),
+        )
+        if stats.stopped:
+            self._note_audience_paused_until = time.monotonic() + _FACT_AUDIENCE_PAUSE_S
             logger.warning("%s; pausing the stage %ds", stats.line(), _FACT_AUDIENCE_PAUSE_S)
         n = sum(stats.labelled.values())
         if n and not stats.stopped:
@@ -641,6 +668,10 @@ class Poller:
                         self.label_item_audience()
                     except Exception as e:
                         logger.error("Item audience labelling failed: %s", e, exc_info=True)
+                    try:
+                        self.label_note_audience()
+                    except Exception as e:
+                        logger.error("Note audience labelling failed: %s", e, exc_info=True)
                     if now_mono - last_orphan_sweep >= _ORPHAN_SWEEP_INTERVAL_S:
                         try:
                             n_orphans = self.sweep_orphan_entities()

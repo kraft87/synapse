@@ -151,9 +151,12 @@ hold a `full` credential for one harness and a `work-safe` one for another.
 **Project scope** is `allowed_projects`: a list of projects, or the single entry `*` for
 every project (`synapse-admin mint <label> --projects '*'`). An empty list is no project.
 `*` counts only with the switch on; with it off it is an ordinary entry that matches no
-project. A credential minted without a stated scope inherits the union of the other
-work-safe credentials' lists (never `*`), so state the projects for a credential whose
-scope must not follow the others'.
+project. With the switch off, a credential minted or enrolled without a stated scope
+inherits the union of the other work-safe credentials' lists (never `*`); released
+clients rely on that for a second work machine. With the switch on nothing is inherited:
+an unstated scope is empty, and the credential reads only its own uploads until a scope
+is stated. The switch is read in the process that mints (`synapse-admin mint` reads its
+own environment).
 
 ### The label rule (`SYNAPSE_SERVE_LABELLED=1`)
 
@@ -165,7 +168,7 @@ project is in the credential's scope.** An unlabelled item is never served.
 | Episodes (recall, `recall_full_turns`, `fetch`, `fetch_session`, the board's counts) | `episodes.audience` (schema 072) | `project` in the list | none; an episode with no project is in scope |
 | Timeline events (board, `/timeline/recent`) | `timeline_events.audience` (072) | `project` in the list | none |
 | Preferences (`/preferences/top`, the board's block) | `preferences.audience` (072) | `project` in the list | none |
-| Notes (board, recall, `fetch`) | `notes.audience` (053) | `project` in the list, so a note with no project is out | none |
+| Notes (board, recall, `fetch`) | `notes.audience` (053) when it was stated on `remember` (`audience_source = 'explicit'`), otherwise `notes.content_audience` (074), the verdict on the note's text | `project` in the list, so a note with no project is out | none |
 | KG facts | `kg_relationships.audience` (066), with no fall-through for facts from before 066 | every source project in the list (056) | none; the label alone decides |
 | Web research | `web_artifacts.audience` (063) | none: web research has no project | none |
 
@@ -180,18 +183,74 @@ preference, is labelled from its own text. The rules are the KG fact labeller's:
 private relationships, **career moves (job search, applications, recruiters, interviews,
 offers, salary, opinions about the employer)**, personal life and money, secrets, and
 general knowledge on a private subject are `personal`. Rewriting an item's text clears its
-label, so it is judged again before it is served. Notes are not labelled from their text:
-a note's label is the one `remember` gave it (see "Open points" in the audience-scoping
-spec).
+label, so it is judged again before it is served. Every window of a turn starts with
+the request the turn answers, so a window from the middle of a tool result is not judged
+out of context.
+
+**Notes (schema 074).** `notes.audience` was filled three ways: stated on `remember`,
+derived from the writing device, derived from the note's project. Only the first is a
+decision about the text. So a note also gets a verdict on its text (hook and body, same
+classifier), in `notes.content_audience`, and `notes.audience_source` records whether the
+stored audience was stated (`explicit`) or derived. Under the label rule:
+
+- A stated audience decides, in both directions. `remember(audience="work-safe")` is
+  served whatever the classifier would say, and `audience="personal"` is never served.
+  A later restatement without `audience` keeps both the audience and the fact that it
+  was stated.
+- Otherwise the verdict decides. No verdict yet is no serve, so a note is invisible to a
+  work-safe credential from the moment it is written or edited until the poller has
+  classified it (the next maintenance cycle). That includes a note the credential wrote
+  itself.
+- A note from a full-trust machine is served to work-safe credentials once its text is
+  classified `work-safe` and its project is in their scope.
+- Rows written before 074 have no record of how their audience came about (nothing
+  stored it, and `notes_history` shows that an audience changed, not who decided). They
+  are treated as derived. To keep a hand-reviewed audience, state it again with
+  `remember(..., audience=...)`.
+
+With the switch off none of this is read: `notes.audience` decides, and it is not
+rewritten.
+
+**`remember` from a work-safe credential.** With the switch on, the write is reconciled
+only against notes the credential could be served (label and scope). It cannot update or
+retire a note outside its scope, and the outcome tells it nothing about one.
+
+**When the classifier fails.** A reply that does not line up is split and retried. A
+backend that fails call after call ends the cycle and labels nothing. A text that breaks
+every call it is in gets a strike per cycle; after three it is tried alone, between two
+probe calls, and is written `personal` (`label_model` `error:<model>`) only when both
+probes succeed. A new prompt version makes older labels pending again; until an item is
+relabelled it is served under its old label.
 
 **Coverage.** `synapse-admin labels` prints, per kind, how many items are `work-safe`,
-`personal` and still pending. `synapse-admin labels --run [--workers N]` (in the poller's
-container, which has the LLM settings) works through the backlog; it can be stopped and
-started again. In the poller, `SYNAPSE_EPISODE_AUDIENCE_BATCH`, `_CALLS` and `_WORKERS`
-set how much one maintenance cycle labels.
+`personal` and still pending (a note counts under the label it would be served by).
+`synapse-admin labels --run [--workers N]` (in the poller's container, which has the LLM
+settings) works through the backlog; it can be stopped and started again. In the poller,
+`SYNAPSE_EPISODE_AUDIENCE_BATCH`, `_CALLS` and `_WORKERS` set how much one maintenance
+cycle labels.
+
+**Labelling an existing store.** The poller's defaults (one worker, three calls per
+cycle) keep up with new turns; they would need more than a week for a store of tens of
+thousands of turns. Use `synapse-admin labels --run --workers 8`. The model is the
+episode stage's (`SYNAPSE_EPISODE_AUDIENCE_MODEL`, else `SYNAPSE_LLM_MODEL`, else
+`claude-haiku-4-5` on the `claude-code` provider or `anthropic/claude-haiku-4.5` on the
+`openai` provider). An estimate for about 63,000 turns, not a measurement: 420,000
+windows, 10,500 calls, 120 million input tokens and 7 million output tokens; 4 to 11
+hours with 8 workers if a call takes 10 to 30 seconds. On the `claude-code` provider the
+calls count against the subscription's usage limit, and a usage-limit stop ends the run
+(start it again later).
+
+**Database cost of the backfill.** Each label is one UPDATE of the row. No index holds a
+label column, but on a table whose pages are full the update is still not a HOT update
+(measured on a scratch database: 3 of 60,000), so each labelled episode gets one new
+entry in every index of `episodes`, the same as one `retrieval_count` bump. Measured with
+embeddings and both search indexes present: about 4 ms per episode, and the indexes grew
+by about 40 percent until the space is reused. Run `VACUUM (ANALYZE) episodes` after the
+backfill; `REINDEX INDEX CONCURRENTLY` on the vector and BM25 indexes is optional.
 
 **Rollout.** Leave the switch off until `synapse-admin labels` shows nothing pending,
-then set `SYNAPSE_SERVE_LABELLED=1` on the MCP server. With the switch off, a work-safe
+then set `SYNAPSE_SERVE_LABELLED=1` on the MCP server (and in the environment
+`synapse-admin mint` runs in). With the switch off, a work-safe
 credential is served by project and not by label, so **do not mint a work-safe credential
 for a harness that sends what it reads to a party outside your control until the switch
 is on.** The server cannot enforce this for you: with the switch off it has no rule that

@@ -9,8 +9,19 @@ maintenance cycle does. ``synapse-admin labels`` prints the first and ``--run`` 
 second.
 
 Web research is counted but not run here: its labeller is per document, with its own
-review script (``scripts/web_audience_backfill.py``). Notes always carry a label
-(``notes.audience`` is NOT NULL), so they have no pending count.
+review script (``scripts/web_audience_backfill.py``). A note is counted under the label
+the rule serves it by (:data:`ingestion.surfaces.NOTE_LABEL_SQL`): its stated audience,
+else the verdict on its text, else pending. A label from an older prompt version counts
+as pending for the kinds whose labeller relabels them.
+
+**How long the backfill takes.** The episodes are nearly all of the work. One classifier
+call carries ``batch`` windows (40) and one worker makes one call at a time, so the time
+is about ``windows / 40 * seconds per call / workers``. The poller's defaults (one
+worker, three calls per maintenance cycle) are sized to keep up with new turns, not to
+label an existing store: use ``synapse-admin labels --run --workers 8`` for that. It
+uses the episode stage's model (``SYNAPSE_EPISODE_AUDIENCE_MODEL``, else
+``SYNAPSE_LLM_MODEL``, else the client's default) for episodes and notes and the fact
+stage's model for the rest, and it is safe to stop and start again.
 """
 
 from __future__ import annotations
@@ -21,7 +32,8 @@ from typing import Any
 
 from psycopg.rows import dict_row
 
-from ingestion import episode_audience, fact_audience, item_audience
+from ingestion import episode_audience, fact_audience, item_audience, note_audience
+from ingestion.surfaces import EXPLICIT_SOURCE, NOTE_LABEL_SQL
 from ingestion.web_audience import SERVED_KINDS
 
 
@@ -48,21 +60,53 @@ class Coverage:
         )
 
 
-# kind -> (table, the rows that are served and so need a label). Constants of this module.
-_COUNTED: tuple[tuple[str, str, str], ...] = (
-    ("episodes", "episodes", "TRUE"),
-    ("timeline", "timeline_events", "TRUE"),
-    ("preferences", "preferences", "t_invalid IS NULL"),
-    ("facts", "kg_relationships", "web_artifact_id IS NULL AND fact IS NOT NULL AND fact <> ''"),
-    ("notes", "notes", "superseded_by IS NULL"),
-    (
-        "web",
-        "web_artifacts",
-        "content_markdown IS NOT NULL AND kind IN ("
-        + ", ".join(f"'{k}'" for k in SERVED_KINDS)
-        + ")",
-    ),
-)
+#: Classifier calls per worker per round of :func:`run` on the episodes (the poller's
+#: cycle uses ``SYNAPSE_EPISODE_AUDIENCE_CALLS``).
+RUN_CALLS = 10
+
+
+def _stale(version: int, column: str = "label_version") -> str:
+    return f"{column} BETWEEN 1 AND {int(version) - 1}"
+
+
+def _counted() -> tuple[tuple[str, str, str, str, str], ...]:
+    """kind -> (table, the rows that are served and so need a label, the label they are
+    served by, when that label is waiting to be replaced). Built from constants only."""
+    return (
+        ("episodes", "episodes", "TRUE", "audience", _stale(episode_audience.LABEL_VERSION)),
+        ("timeline", "timeline_events", "TRUE", "audience", _stale(fact_audience.LABEL_VERSION)),
+        (
+            "preferences",
+            "preferences",
+            "t_invalid IS NULL",
+            "audience",
+            _stale(fact_audience.LABEL_VERSION),
+        ),
+        (
+            "facts",
+            "kg_relationships",
+            "web_artifact_id IS NULL AND fact IS NOT NULL AND fact <> ''",
+            "audience",
+            "FALSE",
+        ),
+        (
+            "notes",
+            "notes",
+            "superseded_by IS NULL",
+            NOTE_LABEL_SQL,
+            f"audience_source IS DISTINCT FROM '{EXPLICIT_SOURCE}' AND "
+            + _stale(episode_audience.LABEL_VERSION),
+        ),
+        (
+            "web",
+            "web_artifacts",
+            "content_markdown IS NOT NULL AND kind IN ("
+            + ", ".join(f"'{k}'" for k in SERVED_KINDS)
+            + ")",
+            "audience",
+            "FALSE",
+        ),
+    )
 
 
 def coverage(conn: Any) -> list[Coverage]:
@@ -70,11 +114,12 @@ def coverage(conn: Any) -> list[Coverage]:
     column is missing on this database is reported as such, never as zero pending."""
     out: list[Coverage] = []
     cur = conn.cursor(row_factory=dict_row)
-    for kind, table, where in _COUNTED:
+    for kind, table, where, label, stale in _counted():
         try:
             with conn.transaction():
                 rows = cur.execute(
-                    f"SELECT audience, count(*) AS n FROM {table} WHERE {where} GROUP BY 1"  # nosec B608 — table and predicate are constants of this module
+                    f"SELECT CASE WHEN {stale} THEN NULL ELSE {label} END AS audience, "  # nosec B608 — every part is a constant of this module
+                    f"count(*) AS n FROM {table} WHERE {where} GROUP BY 1"
                 ).fetchall()
         except Exception as e:
             out.append(Coverage(kind, missing=str(e).splitlines()[0][:120]))
@@ -96,6 +141,10 @@ def complete(rows: list[Coverage]) -> bool:
     return all(not r.missing and r.pending == 0 for r in rows)
 
 
+def _clamp(n: int | None, default: int, top: int) -> int:
+    return min(top, max(1, n if n is not None else default))
+
+
 def run(
     connect: fact_audience.Connect,
     make_llm: Callable[[], Any],
@@ -106,15 +155,23 @@ def run(
     report: Callable[[str], None] = print,
     key: str = "",
 ) -> bool:
-    """Label episodes, then timeline events, preferences and KG facts, in rounds, until
-    nothing is pending, a stage stops (a usage limit, a failing backend), or
-    ``max_rounds`` is reached. Each round is one cycle of each stage, with ``workers``
-    classifier calls at a time on the episodes. Safe to stop and start again: every label
-    is committed as it is made. Returns True when the round loop ran dry."""
+    """Label episodes, then notes, timeline events, preferences and KG facts, in rounds,
+    until nothing is pending, a stage stops on a usage limit, the classifier keeps
+    failing, or ``max_rounds`` is reached. Each round is one cycle of each stage, with
+    ``workers`` classifier calls at a time on the episodes. ``workers`` and ``batch`` are
+    held to each stage's limits. Safe to stop and start again: every label is committed
+    as it is made. Returns True when the round loop ran dry with no stage skipped.
+
+    A "classifier failing" stop does not end the run at once: a text that breaks calls
+    needs :data:`episode_audience.STRIKE_LIMIT` cycles before it is tried alone, so the
+    run goes on for that many rounds and one more. A backend that is down fails them
+    all and the run ends."""
     llm = make_llm()
-    ep_batch = batch or episode_audience.DEFAULT_BATCH
-    item_batch = batch or fact_audience.DEFAULT_BATCH
+    workers = _clamp(workers, 4, episode_audience.MAX_WORKERS)
+    ep_batch = _clamp(batch, episode_audience.DEFAULT_BATCH, episode_audience.MAX_BATCH)
+    item_batch = _clamp(batch, fact_audience.DEFAULT_BATCH, fact_audience.MAX_BATCH)
     rounds = 0
+    failing = 0
     while max_rounds is None or rounds < max_rounds:
         rounds += 1
         stats: list[Any] = [
@@ -122,12 +179,15 @@ def run(
                 connect,
                 llm,
                 batch=ep_batch,
-                calls=episode_audience.DEFAULT_CALLS,
+                calls=RUN_CALLS,
                 workers=workers,
                 make_llm=make_llm,
                 key=key,
                 force=True,
-            )
+            ),
+            note_audience.label_pending(
+                connect, llm, batch=ep_batch, calls=RUN_CALLS, key=key, force=True
+            ),
         ]
         for kind in item_audience.KINDS:
             stats.append(
@@ -142,8 +202,15 @@ def run(
         )
         lines = [s.line() for s in stats]
         report(f"round {rounds}: " + "; ".join(lines))
-        if any(s.skipped or s.stopped for s in stats):
+        skipped = [s for s in stats if s.skipped]
+        if len(skipped) == len(stats) or any(s.stopped == "usage limit" for s in stats):
             return False
+        if any(s.stopped for s in stats):
+            failing += 1
+            if failing > episode_audience.STRIKE_LIMIT + 1:
+                return False
+            continue
+        failing = 0
         if not any(sum(s.labelled.values()) for s in stats):
-            return True
+            return not skipped
     return False

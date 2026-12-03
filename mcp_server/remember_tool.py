@@ -19,7 +19,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from ingestion.secret_redact import redact_secrets
-from ingestion.surfaces import SurfaceTrust
+from ingestion.surfaces import ScopedAudience, SurfaceTrust
 from mcp_server.caller_trust import note_ignored_surface
 
 logger = logging.getLogger(__name__)
@@ -217,6 +217,7 @@ def register(
                 # never widen a WRITE — defaulting an unrecognised credential's notes to
                 # work-safe would turn a fail-closed read rule into a leak.
                 caller_restricted = trust.known and trust.restricted
+                note_filter = trust.audience_filter
                 # The same unknown caller is also never matched against an existing note
                 # (`caller_known`): a match could overwrite or retire a note it may not
                 # read, and the outcome would tell it that one exists.
@@ -234,6 +235,13 @@ def register(
                     audience=audience,
                     caller_restricted=caller_restricted,
                     caller_known=trust.known,
+                    # Under the label rule the write is matched only against notes this
+                    # credential could be served (None while the rule is off).
+                    caller_scope=(
+                        note_filter
+                        if caller_restricted and isinstance(note_filter, ScopedAudience)
+                        else None
+                    ),
                 )
             finally:
                 db.close()

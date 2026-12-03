@@ -65,7 +65,13 @@ import os
 from typing import Any, cast
 
 from ingestion.llm_client import MalformedResponseError, parse_with_retry, stage_model
-from ingestion.surfaces import AUDIENCES, RESTRICTED_AUDIENCE, derive_audience
+from ingestion.surfaces import (
+    AUDIENCES,
+    DERIVED_SOURCE,
+    EXPLICIT_SOURCE,
+    RESTRICTED_AUDIENCE,
+    derive_audience,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +181,7 @@ def reconcile_note(
     audience: str | None = None,
     caller_restricted: bool = False,
     caller_known: bool = True,
+    caller_scope: str | None = None,
 ) -> dict[str, Any]:
     """Write one explicit note, reconciling against the live set.
 
@@ -205,6 +212,10 @@ def reconcile_note(
     short-lived twin.
 
     * A restricted caller matches only work-safe notes, whatever ``audience`` it passed.
+      Under the label rule ``caller_scope`` is that caller's notes filter
+      (``SurfaceTrust.audience_filter``), and it matches only notes it could be SERVED:
+      the served label and its project scope. It can then never update or retire a note
+      outside its scope, nor learn from the outcome that one exists.
     * A full-trust caller matches in the tier its write will be stored under first. If
       nothing there matches, it looks in the other tier. A note found there is retired
       by a contradiction (the new note takes its own tier), is left alone by a
@@ -246,7 +257,7 @@ def reconcile_note(
     other_tier = False
     if vec is not None and caller_known:
         if caller_restricted:
-            top = _live_match(db, vec, type, RESTRICTED_AUDIENCE)
+            top = _live_match(db, vec, type, caller_scope or RESTRICTED_AUDIENCE)
         else:
             top = _live_match(db, vec, type, new_audience)
             if top is None:
@@ -265,6 +276,7 @@ def reconcile_note(
                 embed_model=embed_model,
                 source_ref=source_ref,
                 audience=new_audience,
+                audience_source=EXPLICIT_SOURCE if audience else DERIVED_SOURCE,
             )
         )
 

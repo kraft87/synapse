@@ -78,7 +78,9 @@ from ingestion.surfaces import (
 def _grant(args: argparse.Namespace) -> tuple[str, list[str] | None]:
     """(trust, projects). ``None`` projects means "unstated", which lets a work-safe
     surface inherit the scope other work-safe surfaces already have — the usual intent
-    for a second work machine, and never wider than what already exists."""
+    for a second work machine, and never wider than what already exists. Under the label
+    rule (``SYNAPSE_SERVE_LABELLED`` in this process) nothing is inherited: unstated is
+    an empty scope."""
     projects = [p.strip() for p in (args.projects or "").split(",") if p.strip()]
     return ("full" if args.full else WORK_SAFE_TRUST), (projects or None)
 
