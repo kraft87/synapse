@@ -10,6 +10,7 @@ Installed as the ``synapse-admin`` console script, so it is on PATH inside the i
     docker compose exec mcp-server synapse-admin owner list
     docker compose exec mcp-server synapse-admin owner set <entity-uuid> [--apply]
     docker compose exec mcp-server synapse-admin owner clear <entity-uuid> [--apply]
+    docker compose exec poller synapse-admin labels [--run] [--workers N] [--batch N] [--rounds N]
 
 It lives in the package (not ``scripts/``) precisely so it ships in the runtime image:
 the Dockerfile copies ingestion/, mcp_server/, dream/ and schema/, and nothing else.
@@ -39,6 +40,11 @@ That path is deliberately NOT a token: it is a Postgres connection, which means 
 access on the database host (or ``docker compose exec``, which is the same authority).
 That is a strictly higher bar than holding a bearer, and it is the right shape for a
 recovery tool — hard to reach casually, always available to whoever owns the box.
+
+**Labels** prints how much of the store carries an audience label, by kind (work-safe,
+personal, pending). ``--run`` works through the backlog with the poller's own labelling stages
+(:mod:`ingestion.audience_labels`); it needs the LLM provider settings the poller has, so
+run it in the poller's container. It can be stopped and started again at any point.
 
 DSN from ``--db-url``, else ``SYNAPSE_DB_URL`` (already set in every container's env).
 ``mint`` defaults to restricted, inheriting the project scope other approved restricted
@@ -70,6 +76,35 @@ def _grant(args: argparse.Namespace) -> tuple[str, list[str] | None]:
     for a second work machine, and never wider than what already exists."""
     projects = [p.strip() for p in (args.projects or "").split(",") if p.strip()]
     return ("full" if args.full else "restricted"), (projects or None)
+
+
+def _labels(args: argparse.Namespace) -> int:
+    """``labels``: the coverage readout, after an optional backfill run. Exit 0 when
+    nothing is pending, 1 while something is, 2 when a kind cannot be counted."""
+    from ingestion import audience_labels
+
+    def _connect() -> Any:
+        return psycopg.connect(args.db_url)
+
+    if args.run:
+        from ingestion.llm_client import create_llm_client
+
+        dry = audience_labels.run(
+            _connect,
+            create_llm_client,
+            workers=args.workers,
+            batch=args.batch,
+            max_rounds=args.rounds,
+            key=args.db_url,
+        )
+        print("backlog done" if dry else "stopped before the backlog was done")
+    with psycopg.connect(args.db_url, autocommit=True) as conn:
+        rows = audience_labels.coverage(conn)
+    for r in rows:
+        print(r.line())
+    if any(r.missing for r in rows):
+        return 2
+    return 0 if audience_labels.complete(rows) else 1
 
 
 def _print_token(out: dict[str, Any], *, bootstrap: bool = False) -> None:
@@ -134,6 +169,12 @@ def main(argv: list[str] | None = None) -> int:
     ap_mint.add_argument("--full", action="store_true")
     ap_mint.add_argument("--projects", default="")
 
+    ap_labels = sub.add_parser("labels", help="audience label coverage, and the backfill")
+    ap_labels.add_argument("--run", action="store_true", help="label the backlog first")
+    ap_labels.add_argument("--workers", type=int, default=4, help="episode calls at a time")
+    ap_labels.add_argument("--batch", type=int, default=None, help="lines per classifier call")
+    ap_labels.add_argument("--rounds", type=int, default=None, help="stop after N rounds")
+
     ap_boot = sub.add_parser("bootstrap")
     ap_boot.add_argument("label")
 
@@ -183,6 +224,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "owner":
         return _owner(args)
+
+    if args.cmd == "labels":
+        return _labels(args)
 
     if args.cmd == "revoke":
         n = revoke_surface(args.db_url, args.surface_id)

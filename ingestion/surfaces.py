@@ -177,6 +177,19 @@ OWN_SURFACE_PROBE = ColumnProbe(
 )
 
 
+#: Schema 072 adds ``audience`` / ``label_version`` / ``label_model`` to episodes,
+#: timeline_events and preferences. The poller's labellers ask this first and label nothing
+#: until all nine columns exist. Nothing is served by these labels yet.
+LABELS_PROBE = ColumnProbe(
+    "SELECT 1 FROM pg_attribute "
+    "WHERE NOT attisdropped "
+    "  AND attrelid IN (to_regclass('episodes'), to_regclass('timeline_events'), "
+    "                   to_regclass('preferences')) "
+    "  AND attname IN ('audience', 'label_version', 'label_model') "
+    "HAVING count(*) = 9",
+    "schema 072 (audience labels)",
+)
+
 #: Schema 063 adds ``web_artifacts.audience``. Restricted web serving, the poller's labeller
 #: and the brief script's ``--audience`` all ask this first; until the column exists a
 #: restricted caller is served no web chunks (the pre-063 answer) and nothing is labelled.

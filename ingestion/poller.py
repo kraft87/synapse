@@ -90,6 +90,9 @@ class Poller:
         self._audience_llm = audience_llm
         # time.monotonic() before which the fact-audience stage stays idle (a usage-limit stop).
         self._fact_audience_paused_until = 0.0
+        # Likewise for the episode, timeline and preference label stages (schema 072).
+        self._episode_audience_paused_until = 0.0
+        self._item_audience_paused_until = 0.0
         self._extraction = extraction_pipeline
         # Per-THREAD (db, pipeline) builder for the concurrent drain path: Database
         # holds one non-autocommit connection whose commit/rollback would entangle
@@ -177,6 +180,66 @@ class Poller:
         elif stats.worked():
             logger.info(stats.line())
         return stats.embedded
+
+    def label_episode_audience(self) -> int:
+        """Label a bounded batch of unlabelled episodes work-safe or personal, newest
+        first, so the label rule can serve a work-safe credential the work-safe ones
+        (schema 072). A no-op before 072, while no such credential has a project scope,
+        without an LLM client, with ``SYNAPSE_EPISODE_AUDIENCE=0``, or for a while after a
+        stop (a usage limit, or classifier calls that keep failing). Returns the number
+        labelled."""
+        from ingestion import episode_audience
+        from ingestion.llm_client import create_llm_client
+
+        if self._audience_llm is None or not episode_audience.enabled():
+            return 0
+        if time.monotonic() < self._episode_audience_paused_until:
+            return 0
+        stats = episode_audience.label_pending(
+            self._db._conn,
+            self._audience_llm,
+            batch=episode_audience.batch_from_env(),
+            calls=episode_audience.calls_from_env(),
+            workers=episode_audience.workers_from_env(),
+            make_llm=create_llm_client,
+        )
+        if stats.stopped:
+            self._episode_audience_paused_until = time.monotonic() + _FACT_AUDIENCE_PAUSE_S
+            logger.warning("%s; pausing the stage %ds", stats.line(), _FACT_AUDIENCE_PAUSE_S)
+        n = sum(stats.labelled.values())
+        if n and not stats.stopped:
+            logger.info(stats.line())
+        return n
+
+    def label_item_audience(self) -> int:
+        """Label a bounded batch of unlabelled timeline events and preferences (schema
+        072): an event takes its source episode's label where it has one, the rest are
+        classified from their own text. The same no-op conditions as the episode stage,
+        with ``SYNAPSE_ITEM_AUDIENCE=0`` as its switch. Returns the number labelled."""
+        from ingestion import fact_audience, item_audience
+
+        if self._audience_llm is None or not item_audience.enabled():
+            return 0
+        if time.monotonic() < self._item_audience_paused_until:
+            return 0
+        n = 0
+        for kind in item_audience.KINDS:
+            stats = item_audience.label_pending(
+                self._db._conn,
+                self._audience_llm,
+                kind,
+                batch=fact_audience.batch_from_env(),
+                calls=fact_audience.calls_from_env(),
+            )
+            if stats.stopped:
+                self._item_audience_paused_until = time.monotonic() + _FACT_AUDIENCE_PAUSE_S
+                logger.warning("%s; pausing the stage %ds", stats.line(), _FACT_AUDIENCE_PAUSE_S)
+                break
+            labelled = sum(stats.labelled.values())
+            if labelled:
+                logger.info(stats.line())
+            n += labelled
+        return n
 
     def label_fact_audience(self) -> int:
         """Label a bounded batch of unlabelled KG facts work-safe or personal, so restricted
@@ -568,6 +631,16 @@ class Poller:
                         # (restricted callers are served only labelled ones, plus the facts
                         # older than 066) and the next cycle retries them.
                         logger.error("Fact audience labelling failed: %s", e, exc_info=True)
+                    try:
+                        self.label_episode_audience()
+                    except Exception as e:
+                        # The episodes stay unlabelled (the label rule serves only
+                        # labelled ones) and the next cycle retries them.
+                        logger.error("Episode audience labelling failed: %s", e, exc_info=True)
+                    try:
+                        self.label_item_audience()
+                    except Exception as e:
+                        logger.error("Item audience labelling failed: %s", e, exc_info=True)
                     if now_mono - last_orphan_sweep >= _ORPHAN_SWEEP_INTERVAL_S:
                         try:
                             n_orphans = self.sweep_orphan_entities()

@@ -174,6 +174,7 @@ FILES=(
   069_one_memory_cleanup.sql
   070_note_history.sql
   071_board_serves.sql
+  072_audience_labels.sql
 )
 
 # Drift guard: a numbered .sql in schema/ that isn't in the list above means
