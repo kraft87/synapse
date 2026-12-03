@@ -692,3 +692,45 @@ def test_no_index_holds_a_label_column_so_a_label_write_can_be_a_hot_update(clea
         if table != "notes":  # notes.audience is schema 053's and is not written by a labeller
             names += ("audience",)
         assert not any(n in indexdef for n in names), indexdef
+
+
+def test_preferences_that_break_every_call_are_tried_alone_after_three_cycles(
+    reader, db_url, monkeypatch
+):
+    good = [add_pref(reader, f"a rule {i}", WORK) for i in range(2)]
+    bad = [add_pref(reader, f"POISON rule {i}", WORK) for i in range(4)]
+    monkeypatch.setattr(fa, "structured_call", Judge(poison="POISON"))
+
+    def cycle():
+        return ia.label_pending(
+            _connect(db_url), object(), ia.PREFERENCES, batch=2, calls=4, model="m1"
+        )
+
+    for n in range(1, ea.STRIKE_LIMIT + 1):
+        stats = cycle()
+        assert stats.stopped == "classifier failing" and not stats.labelled
+        assert all(label_of(reader, "preferences", i) == (None, None, f"|failed:{n}") for i in bad)
+        assert all(label_of(reader, "preferences", i)[0] is None for i in good)
+    stats = cycle()
+    assert not stats.stopped and stats.labelled == {"work-safe": 2, "personal/error": 4}
+    assert all(
+        label_of(reader, "preferences", i) == ("personal", fa.LABEL_VERSION, "error:m1")
+        for i in bad
+    )
+    assert all(label_of(reader, "preferences", i)[0] == "work-safe" for i in good)
+
+
+def test_an_outage_never_labels_a_suspect_preference(reader, db_url, monkeypatch):
+    pref = add_pref(reader, "an ordinary rule", WORK)
+    reader.execute("UPDATE preferences SET label_model = '|failed:3' WHERE id = %s", (pref,))
+    for judge in (
+        Judge(fail=LLMHTTPError("HTTP 503")),
+        Judge(fail=LLMHTTPError("HTTP 503"), fail_after=1),  # down after the first probe
+    ):
+        monkeypatch.setattr(fa, "structured_call", judge)
+        stats = ia.label_pending(_connect(db_url), object(), ia.PREFERENCES, model="m1")
+        assert stats.stopped == "classifier failing" and not stats.labelled
+        assert label_of(reader, "preferences", pref) == (None, None, "|failed:3")
+    monkeypatch.setattr(fa, "structured_call", Judge())
+    ia.label_pending(_connect(db_url), object(), ia.PREFERENCES, model="m1")
+    assert label_of(reader, "preferences", pref) == ("work-safe", fa.LABEL_VERSION, "m1")

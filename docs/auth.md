@@ -197,6 +197,10 @@ stored audience was stated (`explicit`) or derived. Under the label rule:
   served whatever the classifier would say, and `audience="personal"` is never served.
   A later restatement without `audience` keeps both the audience and the fact that it
   was stated.
+- Only a full-trust caller can state `work-safe`. From a work-safe credential (or a
+  caller with no credential) `audience="work-safe"` is not a statement: the note waits
+  for the classifier like any other. The same holds when such a caller rewrites a note
+  whose audience was stated earlier. `audience="personal"` counts from any caller.
 - Otherwise the verdict decides. No verdict yet is no serve, so a note is invisible to a
   work-safe credential from the moment it is written or edited until the poller has
   classified it (the next maintenance cycle). That includes a note the credential wrote
@@ -229,14 +233,17 @@ settings) works through the backlog; it can be stopped and started again. In the
 `SYNAPSE_EPISODE_AUDIENCE_BATCH`, `_CALLS` and `_WORKERS` set how much one maintenance
 cycle labels.
 
-**Labelling an existing store.** The poller's defaults (one worker, three calls per
+**Labelling an existing store.** The poller's defaults (one worker, twelve calls per
 cycle) keep up with new turns; they would need more than a week for a store of tens of
 thousands of turns. Use `synapse-admin labels --run --workers 8`. The model is the
 episode stage's (`SYNAPSE_EPISODE_AUDIENCE_MODEL`, else `SYNAPSE_LLM_MODEL`, else
 `claude-haiku-4-5` on the `claude-code` provider or `anthropic/claude-haiku-4.5` on the
-`openai` provider). An estimate for about 63,000 turns, not a measurement: 420,000
-windows, 10,500 calls, 120 million input tokens and 7 million output tokens; 4 to 11
-hours with 8 workers if a call takes 10 to 30 seconds. On the `claude-code` provider the
+`openai` provider). Scaled to about 63,000 turns from a measured sample of 201 real
+turns (Haiku 4.5, 10 windows per call): 470,000 windows, 50,000 calls, about 200 million
+input tokens and 5 million output tokens; about 27 hours with 8 workers at the measured
+16 seconds per call. Keep the calls short: at 40 windows per call the run costs a
+quarter of the calls, but a short private clause in a long technical turn was missed in
+3 of 5 runs. On the `claude-code` provider the
 calls count against the subscription's usage limit, and a usage-limit stop ends the run
 (start it again later).
 

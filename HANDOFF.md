@@ -43,7 +43,10 @@ default.
 - With the switch on, a work-safe credential's `remember` is reconciled only against
   notes it could be served, and a mint or enroll without stated projects gets an empty
   scope (off: it inherits, as before).
-- **The labeller cannot be stalled by one text.** A turn or note that breaks every call
+- Only a full-trust caller can state that a note is `work-safe`. From a work-safe
+  credential the value is not a statement, and the note waits for the classifier.
+- **The labeller cannot be stalled by one text.** A turn, note, timeline event or
+  preference that breaks every call
   gets a strike per cycle, is tried alone after three, and is written `personal` only
   when a probe call before and after it succeeds. An outage labels nothing.
 - Every window of a turn starts with the request the turn answers. A label from an older
@@ -59,8 +62,10 @@ default.
    `schema/074_note_content_label.sql` (`scripts/apply_schema.sh`). Image first, then the
    files. All three are optional for boot.
 3. Run `synapse-admin labels --run --workers 8` in the poller's container. The poller's
-   own defaults would need more than a week for the existing store. Estimate, not
-   measured: 420,000 windows, 10,500 calls, 120 million input tokens, 4 to 11 hours. The
+   own defaults would need more than a week for the existing store. Scaled from a
+   measured sample of 201 real turns (Haiku 4.5, 10 windows per call): 470,000 windows,
+   50,000 calls, about 200 million input tokens and 5 million output tokens, about 16
+   seconds per call, so about 27 hours with 8 workers. The
    model is `SYNAPSE_EPISODE_AUDIENCE_MODEL`, else `SYNAPSE_LLM_MODEL`, else Haiku 4.5.
    The run can be stopped and started again.
 4. Run `VACUUM (ANALYZE) episodes` when it is done. Each label write added one entry to
@@ -91,14 +96,21 @@ default.
 
 - With the switch on, a note is not served to any work-safe credential between a write
   (or an edit) and the poller's next labelling cycle, the writer included.
-- The cost and duration of labelling the existing store are estimates. The classifier's
-  agreement on whole-turn windows is not measured (the rules are the fact labeller's,
-  measured on single facts).
+- The cost and duration of labelling the existing store are scaled from 201 turns of
+  three projects; tokens are counted from characters (4 per token), because the CLI
+  client reports none. Other projects can have longer or shorter turns.
+- The classifier is not the same on every run. On the sample, 34 to 37 of 201 turns were
+  `personal` in three runs at 40 windows per call. A known private clause deep in a
+  technical turn was missed in 3 of 5 runs at 40 windows per call and in 0 of 8 at 10,
+  so 10 is the default. Eight runs is not proof that it is never missed.
+- One kind of miss stays on Haiku 4.5: a technical turn with one phrase that ties it to
+  a job interview was `work-safe` in 2 of 4 runs when its windows shared a call with
+  other turns, and `personal` in 3 of 3 runs on `claude-sonnet-5-5`
+  (`SYNAPSE_EPISODE_AUDIENCE_MODEL`). The stronger model was tried on 24 turns only; its
+  cost for the whole store is not measured.
 - A label write is not a HOT update on a full table page, with or without an index on
   the label (measured on a scratch database). The cost is index growth during the
   backfill, which the VACUUM in step 4 makes reusable.
-- Timeline events and preferences have no strike count: a run of rows that all break
-  calls ends that stage's cycle each time.
 - The old serving path and the `restricted` spelling are removed in a later release.
 
 ## 2026-11-16 — hermes: a turn that grows is uploaded once (plugin 0.24.23)

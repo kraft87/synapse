@@ -7,7 +7,12 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ingestion.db_connection import _EMBED_DIMS, DatabaseConnection, _vector_literal
-from ingestion.surfaces import EXPLICIT_SOURCE, NOTE_LABEL_PROBE, note_scope_sql
+from ingestion.surfaces import (
+    DERIVED_SOURCE,
+    EXPLICIT_SOURCE,
+    NOTE_LABEL_PROBE,
+    note_scope_sql,
+)
 
 
 class NoteStore(DatabaseConnection):
@@ -173,6 +178,7 @@ class NoteStore(DatabaseConnection):
         embed_model: str | None,
         audience: str | None = None,
         if_audience: str | None = None,
+        audience_source: str | None = None,
     ) -> bool:
         """A restated note: refresh hook/body/embedding in place and bump updated_at
         (the note keeps its id — the board line just gets the newer phrasing). Returns
@@ -187,10 +193,12 @@ class NoteStore(DatabaseConnection):
         a retirement) that happened after the read is never overwritten with text meant
         for the other tier. The caller then writes the text as a note of its own.
 
-        An ``audience`` given here is a stated one, so the note's ``audience_source``
-        becomes ``explicit`` (schema 074, once the column exists); a restatement without
-        one leaves the source as it is. The new text loses its content verdict either way
-        (074's trigger)."""
+        ``audience_source`` (schema 074, once the column exists) is written when given.
+        Without it, an ``audience`` given here is taken as a stated one (``explicit``),
+        and a restatement without one leaves the source as it is. The new text loses its
+        content verdict either way (074's trigger)."""
+        if audience_source is None and audience is not None:
+            audience_source = EXPLICIT_SOURCE
         vlit = _vector_literal(embedding)
         where = "id = %s"
         params: list[Any] = [
@@ -206,10 +214,12 @@ class NoteStore(DatabaseConnection):
             params.append(if_audience)
         with self._conn() as conn:
             stated = (
-                f", audience_source = '{EXPLICIT_SOURCE}'"
-                if audience is not None and NOTE_LABEL_PROBE.ready(conn, self._url)
-                else ""
+                f", audience_source = '{DERIVED_SOURCE}'"
+                if audience_source == DERIVED_SOURCE
+                else f", audience_source = '{EXPLICIT_SOURCE}'"
             )
+            if audience_source is None or not NOTE_LABEL_PROBE.ready(conn, self._url):
+                stated = ""
             cur = conn.execute(
                 "UPDATE notes "  # nosec B608 — _EMBED_DIMS is a validated int; `stated` and `where` are literals with bound params
                 f"SET hook = %s, body = %s, embedding = %s::halfvec({_EMBED_DIMS}), "

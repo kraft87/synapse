@@ -216,6 +216,11 @@ def reconcile_note(
       (``SurfaceTrust.audience_filter``), and it matches only notes it could be SERVED:
       the served label and its project scope. It can then never update or retire a note
       outside its scope, nor learn from the outcome that one exists.
+    * ``audience="work-safe"`` is recorded as stated (``audience_source``, schema 074)
+      only from a full-trust caller. From any other caller the note's source is
+      ``derived``, also when it rewrites a note whose audience was stated before, so
+      under the label rule its text is served only after the classifier has read it.
+      ``audience="personal"`` is recorded as stated from any caller.
     * A full-trust caller matches in the tier its write will be stored under first. If
       nothing there matches, it looks in the other tier. A note found there is retired
       by a contradiction (the new note takes its own tier), is left alone by a
@@ -235,6 +240,15 @@ def reconcile_note(
     new_audience = derive_audience(
         db, explicit=audience, caller_restricted=caller_restricted, project=project
     )
+
+    # Whether the stored audience is a statement about the text (schema 074). A stated
+    # ``work-safe`` is one only from a full-trust caller: from any other caller it would
+    # let a credential that is limited to work-safe memory decide what is work-safe, and
+    # have its note served to others unclassified. A stated ``personal`` only narrows,
+    # so it counts from anyone.
+    full_trust = caller_known and not caller_restricted
+    stated = audience is not None and (full_trust or audience != RESTRICTED_AUDIENCE)
+    source = EXPLICIT_SOURCE if stated else DERIVED_SOURCE
 
     vec: list[float] | None = None
     embed_model: str | None = None
@@ -276,7 +290,7 @@ def reconcile_note(
                 embed_model=embed_model,
                 source_ref=source_ref,
                 audience=new_audience,
-                audience_source=EXPLICIT_SOURCE if audience else DERIVED_SOURCE,
+                audience_source=source,
             )
         )
 
@@ -354,6 +368,10 @@ def reconcile_note(
         embed_model=embed_model,
         audience=audience,
         if_audience=top["audience"],
+        # A full-trust restatement without an audience leaves the source as it is. Any
+        # other caller's new text is never served on an earlier statement: it waits for
+        # the classifier unless this write stated ``personal``.
+        audience_source=source if (stated or not full_trust) else None,
     ):
         # The note was retired or moved to another tier while the confirm call ran;
         # writing into it now would put this text under a label it was not written for.

@@ -174,6 +174,11 @@ directly.
 - A restatement that passes `audience` makes the note's audience stated. One that does
   not keeps the stored audience and its source (the existing rule: rephrasing never
   reclassifies).
+- `work-safe` is a statement only from a full-trust caller. A credential that is limited
+  to work-safe memory must not decide what is work-safe: its `audience="work-safe"` is
+  stored as before but recorded `derived`, and its rewrite of any note sets the source
+  to `derived`, so no text it wrote is served before the classifier has read it.
+  `personal` only narrows and is a statement from any caller.
 - `notes_history` gains `audience_source`, so an old version shows whether its audience
   was stated. The verdict is not kept there (it is a function of the text the row
   holds), and writing a verdict adds no history row.
@@ -190,13 +195,6 @@ scope. Inheriting the other credentials' union stays the behaviour with the swit
 
 - *A note is not served between a write and its classification.* That holds for the
   credential that wrote it too. The poller's next maintenance cycle closes the gap.
-- *An explicit audience from a work-safe credential is trusted.* Such a credential can
-  pass `audience="work-safe"` on its own note and other work-safe credentials with the
-  project in scope are served it unclassified. It could already write work-safe notes
-  (rule 2); the text is its own.
-- *Timeline events and preferences that break every call* still end their stage's cycle
-  each time (they are one line each, so one bad row is isolated by the split in the same
-  cycle; the stall needs a run of bad rows). Only episodes and notes have strikes.
 - *Skills.* `/skills/*` matches project names literally, so the `*` scope is served no
   project skill.
 

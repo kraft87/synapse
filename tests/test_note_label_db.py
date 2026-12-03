@@ -573,3 +573,80 @@ def test_on_an_unstated_scope_is_empty_and_off_it_is_inherited(clean, db_url, mo
     assert made["trust"] == "work-safe" and made["allowed_projects"] == []
     stated = mint_surface(db_url, "harness two", "work-safe", [OTHER])["surface"]
     assert stated["allowed_projects"] == [OTHER]
+
+
+# ---------------------------------------------------------------------------
+# Who may state that a note is work-safe
+# ---------------------------------------------------------------------------
+
+
+def _write(db, slot, hook, **kw):
+    return reconcile_note(
+        db,
+        OneHotEmbedder(slot),
+        object(),
+        hook=hook,
+        body="text",
+        type="project",
+        project=WORK,
+        source_ref=None,
+        **kw,
+    )["note_id"]
+
+
+def test_only_a_full_trust_caller_can_state_that_a_note_is_work_safe(reader, db_url, on, judge):
+    db = Database(db_url)
+    try:
+        scope = _SCOPED.audience_filter
+        limited = dict(caller_restricted=True, caller_scope=scope)
+        by_full = _write(db, 50, "full says safe SECRET", audience="work-safe")
+        by_limited = _write(db, 51, "limited says safe SECRET", audience="work-safe", **limited)
+        by_limited_ok = _write(db, 52, "limited says safe", audience="work-safe", **limited)
+        by_unknown = _write(
+            db, 53, "unknown says safe SECRET", audience="work-safe", caller_known=False
+        )
+        personal = _write(db, 54, "limited says personal", audience="personal", **limited)
+    finally:
+        db.close()
+    ids = [by_full, by_limited, by_limited_ok, by_unknown, personal]
+    assert [note_label(reader, i)[3] for i in ids] == [
+        "explicit",
+        "derived",
+        "derived",
+        "derived",
+        "explicit",
+    ]
+    # Before the classifier has read them, only the full-trust statement is served.
+    assert _served(db_url, ids, _SCOPED) == ["full says safe SECRET"]
+    na.label_pending(_connect(db_url), object())
+    assert _served(db_url, ids, _SCOPED) == ["full says safe SECRET", "limited says safe"]
+
+
+def test_a_limited_callers_rewrite_of_a_stated_note_waits_for_the_classifier(
+    reader, db_url, on, judge, monkeypatch
+):
+    monkeypatch.setattr(notes_mod, "parse_with_retry", lambda *a, **k: "same")
+    db = Database(db_url)
+    try:
+        note = _write(db, 55, "the deploy steps", audience="work-safe")  # stated, full trust
+        assert _served(db_url, [note], _SCOPED) == ["the deploy steps"]
+        res = reconcile_note(
+            db,
+            OneHotEmbedder(55),
+            object(),
+            hook="the deploy steps and a SECRET",
+            body="text",
+            type="project",
+            project=WORK,
+            source_ref=None,
+            audience="work-safe",
+            caller_restricted=True,
+            caller_scope=_SCOPED.audience_filter,
+        )
+    finally:
+        db.close()
+    assert res["outcome"] == "updated" and res["note_id"] == note
+    assert note_label(reader, note) == (None, None, None, "derived")
+    assert _served(db_url, [note], _SCOPED) == []
+    na.label_pending(_connect(db_url), object())
+    assert note_label(reader, note)[0] == "personal" and _served(db_url, [note], _SCOPED) == []

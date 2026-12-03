@@ -107,13 +107,17 @@ STRIKE_LIMIT = 3
 PROBE_LINE = "The build finished and all unit tests passed."
 
 #: Windows per classifier call (``SYNAPSE_EPISODE_AUDIENCE_BATCH``, 1..:data:`MAX_BATCH`).
-DEFAULT_BATCH = 40
+#: Kept short on purpose. A window is mostly technical text, and in a long call the model
+#: gives one short private clause less weight: on a sample of real turns a known private
+#: clause deep in a technical turn was missed in 3 of 5 runs at 40 windows per call and in
+#: 0 of 8 at 10. A call of 10 costs about 4 times the calls and 1.7 times the input text.
+DEFAULT_BATCH = 10
 MAX_BATCH = 100
 
 #: Classifier calls per worker per maintenance cycle (``SYNAPSE_EPISODE_AUDIENCE_CALLS``, at
 #: least 1). A cycle takes whole turns up to ``batch * calls`` windows per worker, so one
 #: long turn can add a call or two. Raise it to work through a backlog faster.
-DEFAULT_CALLS = 3
+DEFAULT_CALLS = 12
 
 #: Classifier calls in flight at a time (``SYNAPSE_EPISODE_AUDIENCE_WORKERS``,
 #: 1..:data:`MAX_WORKERS`). Each worker has its own LLM client and its own failure count.
@@ -167,6 +171,18 @@ EVERY part of the excerpt: one private sentence, one private search result, one 
 line of a quoted note makes the whole excerpt private, however technical the rest is. A \
 search of the user's memory whose query asks about a private subject is private even when \
 no result is shown. Text the user or a tool quoted is judged like the user's own.
+
+A tool call that searches the user's memory (a name with recall or search in it) carries \
+a QUERY: a list of topics, separated by commas or semicolons, that the turn is about. \
+Judge each topic on its own, as something the turn touched. A topic about the user's \
+health, their relationships or family, their money, or their job and career (a job search, \
+an interview, a named prospective employer, whether a project helps the user's career or \
+job prospects) is private, even as a few words inside an otherwise technical query, and \
+even truncated.
+
+Technical text that is prepared for a job interview is career text: a design or an \
+explanation with an "interview version", an "interview story" or an "interview answer", \
+or said to help in an interview, is private, however technical the rest is.
 
 """
     + _rules()
@@ -518,15 +534,16 @@ def _label_group(
     return stats
 
 
-def _probe(llm: Any, stamp: str) -> bool:
-    """True when a one-line call on a harmless text is answered: the backend works."""
+def probe(llm: Any, stamp: str, prompt: str | None = None) -> bool:
+    """True when a one-line call on a harmless text is answered: the backend works.
+    ``prompt`` is the stage's (this module's by default)."""
     try:
         got = fa.classify_batch(
             llm,
             [{"id": 0, "fact": PROBE_LINE}],
             model=stamp,
             health=fa.CycleHealth(limit=1),
-            prompt=PROMPT,
+            prompt=prompt or PROMPT,
         )
     except fa.ClassifierDown:
         return False
@@ -546,7 +563,7 @@ def _label_suspects(
     nothing more is written."""
     stats = LabelStats(kind=kind)
     try:
-        if not _probe(llm, stamp):
+        if not probe(llm, stamp):
             stats.stopped = "classifier failing"
             return stats
         for ep in suspects:
@@ -556,7 +573,7 @@ def _label_suspects(
             if part.stopped:
                 return stats
             if doubt:
-                if not _probe(llm, stamp):
+                if not probe(llm, stamp):
                     stats.stopped = "classifier failing"
                     return stats
                 logger.warning("%s %s fails alone on a working backend: personal", kind, ep["id"])

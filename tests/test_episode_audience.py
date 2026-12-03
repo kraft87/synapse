@@ -43,6 +43,8 @@ def test_every_window_is_led_by_the_request_and_still_fits_one_prompt_line():
     assert ea.windows("a b", None) == ea.windows("a b", "  ") == ["a b"]
     assert ea.windows("the body", "a title", "note") == ["[note: a title] the body"]
     assert "[user asked: ...]" in ea.PROMPT and "[note: ...]" in ea.PROMPT
+    # The two cases a sample of real turns showed the model misses in technical text.
+    assert "carries a QUERY" in ea.PROMPT and "prepared for a job interview" in ea.PROMPT
 
 
 def test_strikes_are_read_from_the_end_of_the_label_model():
