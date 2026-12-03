@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import secrets
 import time
 from dataclasses import dataclass, replace
@@ -65,19 +66,128 @@ from ingestion.schema_check import ColumnProbe
 logger = logging.getLogger(__name__)
 
 AUDIENCES = ("personal", "work-safe")
-TRUST_LEVELS = ("full", "restricted")
+
+#: The two trust levels (schema 073). Trust names the audience a credential may read:
+#: ``full`` reads everything; ``work-safe`` reads items labelled work-safe, within its
+#: project scope. The level shares its spelling with the audience label
+#: (:data:`RESTRICTED_AUDIENCE`), and they are different columns: compare
+#: ``surfaces.trust`` with :data:`WORK_SAFE_TRUST` and an item's ``audience`` with
+#: :data:`RESTRICTED_AUDIENCE`, never one with the other. A credential is minted per
+#: harness install, so one machine may hold credentials of different levels.
+TRUST_LEVELS = ("full", "work-safe")
+WORK_SAFE_TRUST = "work-safe"
+
+#: The spelling of :data:`WORK_SAFE_TRUST` before schema 073. Read as work-safe wherever a
+#: trust value comes in (a surfaces row, a client's mint request, an OAuth claim) for one
+#: release, and still written to a database 073 has not reached (:func:`_stored_trust`).
+LEGACY_TRUST = "restricted"
+
+#: The ``allowed_projects`` entry that puts every project in a work-safe credential's
+#: scope, items with no project included. It counts only under the label rule
+#: (:func:`serve_labelled`); as a plain allowlist entry it matches no project.
+ALL_PROJECTS = "*"
 STATUSES = ("approved", "revoked")
 
 #: Only this status serves anything. Revoking clears the token hash too, so a revoked
-#: credential matches no row at all.
+#: row is unreachable by credential AND inert by status — belt and braces.
 APPROVED = "approved"
 REVOKED = "revoked"
 
 #: The default audience for an unclassified note — never leaves a trusted host.
 DEFAULT_AUDIENCE = "personal"
-
-#: What a restricted surface is allowed to read from the notes store.
+#: The audience a work-safe credential is served.
 RESTRICTED_AUDIENCE = "work-safe"
+
+#: The rollout switch for the label rule. Off (the default), a work-safe credential is
+#: served exactly what a restricted surface was served before schema 072/073: its project
+#: allowlist, its own uploads, the work-safe notes tier, provenance-proven facts. On, ONE
+#: rule covers every kind of item: it is served iff it is labelled ``work-safe`` AND its
+#: project is in the credential's scope (web research has no project: label only). An
+#: unlabelled item is never served; the caller's own uploads stay readable. Turn it on
+#: once the labellers have covered the store (``synapse-admin labels``).
+SERVE_LABELLED_ENV = "SYNAPSE_SERVE_LABELLED"
+
+
+def serve_labelled() -> bool:
+    """True when :data:`SERVE_LABELLED_ENV` turns the label rule on. Read on every call,
+    so it follows the process environment and nothing caches a stale answer."""
+    return os.environ.get(SERVE_LABELLED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def normalize_trust(value: str | None) -> str:
+    """The trust level ``value`` names: one of :data:`TRUST_LEVELS`. Unstated is
+    ``work-safe`` (an unasked question never resolves to full access), and so is the
+    pre-073 spelling. Raises ``ValueError`` for anything else."""
+    level = (value or "").strip().lower() or WORK_SAFE_TRUST
+    if level == LEGACY_TRUST:
+        return WORK_SAFE_TRUST
+    if level not in TRUST_LEVELS:
+        raise ValueError(f"invalid trust {value!r} — expected one of {TRUST_LEVELS}")
+    return level
+
+
+class LabelledAllowlist(list):  # type: ignore[type-arg]
+    """A work-safe credential's project scope under the label rule (:func:`serve_labelled`).
+
+    It is a list, so every read path that takes an allowlist takes it unchanged. The type
+    is the message: the functions that spell a scope predicate (:func:`episode_scope_sql`,
+    ``kg_pg.scope_predicate``, the preferences read) ask :func:`labelled` and apply the
+    label rule. ``all_projects`` is the ``*`` scope: no project test at all. Copying it
+    (``list(x)``, ``x + y``) drops the type: pass it on as it is.
+    """
+
+    all_projects: bool
+
+    def __init__(self, projects: Any = (), all_projects: bool = False) -> None:
+        super().__init__(projects)
+        self.all_projects = all_projects
+
+
+class ScopedAudience(str):
+    """A work-safe credential's notes filter under the label rule: the ``work-safe`` tier
+    AND the project scope.
+
+    It is the tier string, so every notes read that takes ``audience`` takes it unchanged;
+    :func:`note_scope_sql` is the one place the notes predicate is spelled, and it adds
+    ``project = ANY(projects)`` unless the scope is every project. A note with no project
+    is never in a list. The web leg passes the same value and reads it as the tier alone:
+    web research has no project."""
+
+    projects: tuple[str, ...]
+    all_projects: bool
+
+    def __new__(
+        cls, audience: str, projects: tuple[str, ...] = (), all_projects: bool = False
+    ) -> ScopedAudience:
+        self = super().__new__(cls, audience)
+        self.projects = tuple(projects)
+        self.all_projects = all_projects
+        return self
+
+
+def labelled(allowed_projects: list[str] | None) -> bool:
+    """True when ``allowed_projects`` carries the label rule (a :class:`LabelledAllowlist`)."""
+    return isinstance(allowed_projects, LabelledAllowlist)
+
+
+def all_projects(allowed_projects: list[str] | None) -> bool:
+    """True when ``allowed_projects`` is the label rule with every project in scope."""
+    return isinstance(allowed_projects, LabelledAllowlist) and allowed_projects.all_projects
+
+
+def note_scope_sql(audience: str | None) -> tuple[list[str], list[Any]]:
+    """The notes predicate for a caller's ``audience`` filter, as (clauses, params) to AND
+    into a statement over ``notes``. None (full trust) is no clause; a tier is
+    ``audience = %s``; a :class:`ScopedAudience` (the label rule) adds ``project = ANY(%s)``,
+    which a note with no project never passes, unless its scope is every project."""
+    if audience is None:
+        return [], []
+    clauses: list[str] = ["audience = %s"]
+    params: list[Any] = [str(audience)]
+    if isinstance(audience, ScopedAudience) and not audience.all_projects:
+        clauses.append("project = ANY(%s)")
+        params.append(list(audience.projects))
+    return clauses, params
 
 
 @dataclass(frozen=True)
@@ -89,7 +199,7 @@ class SurfaceTrust:
     """
 
     surface_id: str | None = None
-    trust: str = "restricted"
+    trust: str = WORK_SAFE_TRUST
     allowed_projects: tuple[str, ...] = ()
     known: bool = False
     #: True only when the SERVER established which surface this is: a device token
@@ -98,10 +208,33 @@ class SurfaceTrust:
     #: (schema 057) rides on this flag, never on ``known`` alone.
     credential_bound: bool = False
 
+    def __post_init__(self) -> None:
+        # One spelling inside the server: a verdict built from the pre-073 value (an
+        # OAuth claim issued before the rename, a row 073 has not reached) is work-safe.
+        if self.trust == LEGACY_TRUST:
+            object.__setattr__(self, "trust", WORK_SAFE_TRUST)
+
     @property
     def restricted(self) -> bool:
-        """True unless a surfaces row explicitly granted full trust."""
+        """True unless a surfaces row explicitly granted full trust: a work-safe
+        credential, or a caller no row was found for."""
         return self.trust != "full"
+
+    @property
+    def all_projects(self) -> bool:
+        """True when the project scope is every project (:data:`ALL_PROJECTS`)."""
+        return ALL_PROJECTS in self.allowed_projects
+
+    @property
+    def reported(self) -> str:
+        """The trust value a reply states. ``full`` is ``full``. A work-safe credential is
+        ``work-safe`` once the label rule serves it; until then, and always for a caller
+        with no credential row, it is the pre-073 ``restricted``: replies with the switch
+        off stay what they were, and released clients key their not-enrolled notice on
+        that word."""
+        if not self.restricted:
+            return self.trust
+        return WORK_SAFE_TRUST if self.known and serve_labelled() else LEGACY_TRUST
 
     @property
     def project_filter(self) -> list[str] | None:
@@ -112,8 +245,16 @@ class SurfaceTrust:
         is the intended fail-closed serve: nothing, rather than everything. A KNOWN,
         credential-bound restricted surface additionally reads the rows it ingested
         itself: :attr:`own_surface` always travels with this filter (schema 057).
+
+        Under the label rule (:func:`serve_labelled`) it is a :class:`LabelledAllowlist`:
+        the same list, which the scope functions read as "and the row must be labelled
+        work-safe", with the ``*`` scope marked on it.
         """
-        return None if not self.restricted else list(self.allowed_projects)
+        if not self.restricted:
+            return None
+        if serve_labelled():
+            return LabelledAllowlist(self.allowed_projects, self.all_projects)
+        return list(self.allowed_projects)
 
     @property
     def stamp_surface_id(self) -> str | None:
@@ -140,8 +281,13 @@ class SurfaceTrust:
 
     @property
     def audience_filter(self) -> str | None:
-        """Notes audience to filter on, or None for no filter (full trust)."""
-        return None if not self.restricted else RESTRICTED_AUDIENCE
+        """Notes audience to filter on, or None for no filter (full trust). Under the
+        label rule it is a :class:`ScopedAudience`: the tier and the project scope."""
+        if not self.restricted:
+            return None
+        if serve_labelled():
+            return ScopedAudience(RESTRICTED_AUDIENCE, self.allowed_projects, self.all_projects)
+        return RESTRICTED_AUDIENCE
 
 
 def episode_scope_sql(
@@ -160,6 +306,23 @@ def episode_scope_sql(
     """
     if allowed_projects is None:
         return None
+    if labelled(allowed_projects):
+        # The label rule: a row is served iff it is labelled work-safe (NULL, not labelled
+        # yet, and 'personal' both fail) and its project is in scope; with every project
+        # in scope the label alone decides, a row with no project included. The caller's
+        # own uploads stay readable without a label. On a database without 072 the
+        # statement raises UndefinedColumn and the handlers serve nothing.
+        if all_projects(allowed_projects):
+            if own_surface:
+                return "(audience = 'work-safe' OR surface_id = %s)", [own_surface]
+            return "audience = 'work-safe'", []
+        projects = list(allowed_projects)
+        if own_surface:
+            return (
+                "((project = ANY(%s) AND audience = 'work-safe') OR surface_id = %s)",
+                [projects, own_surface],
+            )
+        return "(project = ANY(%s) AND audience = 'work-safe')", [projects]
     if own_surface:
         return "(project = ANY(%s) OR surface_id = %s)", [allowed_projects, own_surface]
     return "project = ANY(%s)", [allowed_projects]
@@ -179,7 +342,9 @@ OWN_SURFACE_PROBE = ColumnProbe(
 
 #: Schema 072 adds ``audience`` / ``label_version`` / ``label_model`` to episodes,
 #: timeline_events and preferences. The poller's labellers ask this first and label nothing
-#: until all nine columns exist. Nothing is served by these labels yet.
+#: until all nine columns exist. Serving does not ask: a read under the label rule names
+#: ``audience`` outright, and on a database without it the statement fails and the
+#: handlers serve nothing.
 LABELS_PROBE = ColumnProbe(
     "SELECT 1 FROM pg_attribute "
     "WHERE NOT attisdropped "
@@ -189,6 +354,25 @@ LABELS_PROBE = ColumnProbe(
     "HAVING count(*) = 9",
     "schema 072 (audience labels)",
 )
+
+#: Schema 073 lets ``surfaces.trust`` hold ``work-safe``. Until it is applied the CHECK
+#: refuses the value, so a write of the work-safe level stores the pre-073 spelling
+#: (:func:`_stored_trust`), which every read takes as the same level.
+TRUST_RENAME_PROBE = ColumnProbe(
+    "SELECT 1 FROM pg_constraint "
+    "WHERE conname = 'surfaces_trust_chk' AND conrelid = to_regclass('surfaces') "
+    "  AND pg_get_constraintdef(oid) LIKE '%work-safe%'",
+    "schema 073 (work-safe trust)",
+)
+
+
+def _stored_trust(conn: Any, key: str, level: str) -> str:
+    """The value to write to ``surfaces.trust`` for ``level``: itself, except that the
+    work-safe level is written in its pre-073 spelling on a database 073 has not reached."""
+    if level == WORK_SAFE_TRUST and not TRUST_RENAME_PROBE.ready(conn, key):
+        return LEGACY_TRUST
+    return level
+
 
 #: Schema 063 adds ``web_artifacts.audience``. Restricted web serving, the poller's labeller
 #: and the brief script's ``--audience`` all ask this first; until the column exists a
@@ -357,10 +541,11 @@ def _row_to_trust(surface_id: str, row: Any, credential_bound: bool = False) -> 
     WIDENS what a note is later served to."""
     if str(row.get("status") or "") != APPROVED:
         return UNKNOWN_SURFACE
-    trust = str(row["trust"] or "restricted")
-    if trust not in TRUST_LEVELS:  # pragma: no cover - CHECK constraint prevents it
-        logger.warning("surface %r has unknown trust %r; treating as restricted", surface_id, trust)
-        trust = "restricted"
+    try:
+        trust = normalize_trust(str(row["trust"] or ""))
+    except ValueError:  # pragma: no cover - CHECK constraint prevents it
+        logger.warning("surface %r has unknown trust %r: work-safe", surface_id, row["trust"])
+        trust = WORK_SAFE_TRUST
     projects = tuple(str(p) for p in (row["allowed_projects"] or ()))
     return SurfaceTrust(
         surface_id=surface_id,
@@ -507,7 +692,9 @@ def derive_audience(
     2. ``caller_restricted`` — a write from a REGISTERED restricted surface defaults
        ``work-safe``, symmetric with what that host is allowed to read (otherwise notes
        written at work vanish from the work board on the next session).
-    3. ``project`` in the union of restricted surfaces' allowlists ⇒ ``work-safe``.
+    3. ``project`` in the union of work-safe surfaces' allowlists ⇒ ``work-safe``. Only
+       while the label rule is off (:func:`serve_labelled`): the rule ties a note's label
+       to the scopes that exist when it is written, which the label rule must not do.
     4. Otherwise ``personal``.
 
     Note that an UNKNOWN surface must not set ``caller_restricted``: unknown restricts
@@ -519,6 +706,11 @@ def derive_audience(
         return explicit
     if caller_restricted:
         return RESTRICTED_AUDIENCE
+    if serve_labelled():
+        # Under the label rule a credential's scope decides what it READS. It must not
+        # also decide what a note is labelled, or widening one credential's scope would
+        # relabel every later note of that project for all of them. Rule 3 is off.
+        return DEFAULT_AUDIENCE
     if project and project.lower() in {p.lower() for p in restricted_project_union(db)}:
         return RESTRICTED_AUDIENCE
     return DEFAULT_AUDIENCE
@@ -547,7 +739,8 @@ def _surface_row(r: Any) -> dict[str, Any]:
     last = r.get("last_seen_at")
     return {
         "surface_id": r["surface_id"],
-        "trust": r["trust"],
+        # One spelling outward: a row 073 has not reached reads as the level it is.
+        "trust": WORK_SAFE_TRUST if r["trust"] == LEGACY_TRUST else r["trust"],
         "status": r["status"],
         "label": r.get("label"),
         "allowed_projects": list(r["allowed_projects"] or []),
@@ -614,9 +807,10 @@ def _approved_restricted_projects(conn: Any) -> list[str]:
     """
     rows = conn.execute(
         "SELECT DISTINCT unnest(allowed_projects) AS project FROM surfaces "
-        "WHERE trust = 'restricted' AND status = 'approved'"
+        "WHERE trust <> 'full' AND status = 'approved'"
     ).fetchall()
-    return sorted(str(r["project"]) for r in rows if r["project"])
+    # "Every project" is one credential's stated scope, never something to inherit.
+    return sorted(str(r["project"]) for r in rows if r["project"] not in (None, "", ALL_PROJECTS))
 
 
 def mint_surface(
@@ -640,17 +834,18 @@ def mint_surface(
     * ``POST /surfaces/mint`` — an already-trusted device (or the break-glass CLI)
       pre-creating a token for a headless box that will never run a browser flow.
 
-    ``trust`` defaults to ``restricted`` when unstated. That default is for CLIENTS, not
-    for humans: the plugin's install prompt makes the person choose (and defaults to
-    personal, the single-user common case), so an enrollment that arrives with no stated
-    role came from a client that did not ask — and an unasked question must not resolve
-    to full access. A restricted surface with no stated projects inherits the union of
-    what other approved restricted surfaces already read; empty when there are none,
-    which serves only what that device uploads itself (schema 057).
+    ``trust`` defaults to ``work-safe`` when unstated (:func:`normalize_trust`; released
+    clients send the pre-073 ``restricted``, which is the same level). That default is for
+    CLIENTS, not for humans: the plugin's install prompt makes the person choose (and
+    defaults to personal, the single-user common case), so an enrollment that arrives
+    with no stated role came from a client that did not ask — and an unasked question
+    must not resolve to full access. A work-safe surface with no stated projects inherits
+    the union of what other approved work-safe surfaces already read (never the ``*``
+    scope); empty when there are none, which serves only what that device uploads itself
+    (schema 057). State the projects for a credential whose scope must not follow the
+    others'.
     """
-    granted = (trust or "").strip().lower() or "restricted"
-    if granted not in TRUST_LEVELS:
-        raise ValueError(f"invalid trust {granted!r} — expected one of {TRUST_LEVELS}")
+    granted = normalize_trust(trust)
     explicit = (
         [str(p).strip() for p in allowed_projects if str(p).strip()]
         if allowed_projects is not None
@@ -661,14 +856,14 @@ def mint_surface(
         try:
             with conn.transaction():
                 projects: list[str] = []
-                if granted == "restricted":
+                if granted == WORK_SAFE_TRUST:
                     projects = (
                         explicit if explicit is not None else _approved_restricted_projects(conn)
                     )
                 surface = _insert_surface(
                     conn,
                     surface_id=_new_surface_id(),
-                    trust=granted,
+                    trust=_stored_trust(conn, db_url, granted),
                     label=(label or "").strip()[:200] or None,
                     allowed_projects=projects,
                     th=token_hash(tok),
@@ -741,11 +936,11 @@ def upsert_surface(
     Deliberately not a PATCH: a partial update of a security allowlist is how a stale
     entry survives a demotion. The caller states the whole intended state every time.
     """
-    if trust not in TRUST_LEVELS:
-        raise ValueError(f"invalid trust {trust!r} — expected one of {TRUST_LEVELS}")
+    trust = normalize_trust(trust)
     projects = [str(p).strip() for p in allowed_projects if str(p).strip()]
     with pg_pool.connection(db_url, row_factory=dict_row) as conn:
         try:
+            trust = _stored_trust(conn, db_url, trust)
             row = conn.execute(
                 "INSERT INTO surfaces (surface_id, trust, allowed_projects, status) "
                 "VALUES (%s, %s, %s, 'approved') "
@@ -780,9 +975,9 @@ def revoke_surface(db_url: str, surface_id: str) -> int:
         try:
             cur = conn.execute(
                 "UPDATE surfaces SET status = 'revoked', token_hash = NULL, "
-                "  trust = 'restricted', allowed_projects = '{}', updated_at = now() "
+                "  trust = %s, allowed_projects = '{}', updated_at = now() "
                 "WHERE surface_id = %s AND status <> 'revoked'",
-                (surface_id,),
+                (_stored_trust(conn, db_url, WORK_SAFE_TRUST), surface_id),
             )
             return cur.rowcount
         except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn) as e:

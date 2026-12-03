@@ -100,6 +100,7 @@ _DB_FILES = {
     "test_root_surface_lane.py",
     "test_own_surface_episodes.py",
     "test_audience_labels_db.py",
+    "test_label_rule_db.py",
     "test_config_scope.py",
     "test_local_tz_dates.py",
     "test_pg_pool.py",

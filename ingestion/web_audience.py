@@ -257,7 +257,7 @@ SELECT count(*) AS n,
        count(DISTINCT e.surface_id) AS surfaces
 FROM episodes e
 LEFT JOIN surfaces s
-       ON s.surface_id = e.surface_id AND s.trust = 'restricted' AND s.status = 'approved'
+       ON s.surface_id = e.surface_id AND s.trust <> 'full' AND s.status = 'approved'
 WHERE e.session_id = %s
 """
 

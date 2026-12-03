@@ -7,6 +7,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ingestion.db_connection import _EMBED_DIMS, DatabaseConnection, _vector_literal
+from ingestion.surfaces import note_scope_sql
 
 
 class NoteStore(DatabaseConnection):
@@ -23,13 +24,15 @@ class NoteStore(DatabaseConnection):
         decision reads this.
 
         ``audience`` narrows to one tier IN SQL, so a caller that may not see the other
-        tier never receives a row of it, not even to discard. None reads both."""
+        tier never receives a row of it, not even to discard. None reads both. A
+        work-safe-trust caller's value also carries its project list
+        (``surfaces.note_scope_sql``, the one place the notes predicate is spelled)."""
         vlit = _vector_literal(embedding)
         clauses = ["owner_id = %s", "superseded_by IS NULL", "embedding IS NOT NULL"]
         params: list[Any] = [vlit, owner_id]
-        if audience is not None:
-            clauses.append("audience = %s")
-            params.append(audience)
+        tier_sql, tier_args = note_scope_sql(audience)
+        clauses += tier_sql
+        params += tier_args
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT id, hook, body, type, project, audience, "  # nosec B608 — _EMBED_DIMS is a validated int; the WHERE clauses are literals with bound params
@@ -77,9 +80,9 @@ class NoteStore(DatabaseConnection):
             "(type IN ('user','feedback','reference') OR project = %s)",
         ]
         params: list[Any] = [vlit, owner_id, project]
-        if audience is not None:
-            clauses.append("audience = %s")
-            params.append(audience)
+        tier_sql, tier_args = note_scope_sql(audience)
+        clauses += tier_sql
+        params += tier_args
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT id, hook, body, type, project, audience, updated_at, "  # nosec B608 — _EMBED_DIMS is a validated int; the WHERE clauses are literals with bound params
@@ -219,9 +222,9 @@ class NoteStore(DatabaseConnection):
             return []
         clauses = ["id = ANY(%s)"]
         params: list[Any] = [ids]
-        if audience is not None:
-            clauses.append("audience = %s")
-            params.append(audience)
+        tier_sql, tier_args = note_scope_sql(audience)
+        clauses += tier_sql
+        params += tier_args
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT id, hook, body, type, project, audience, updated_at FROM notes "  # nosec B608 — clause list is literal, values are bound
@@ -243,7 +246,7 @@ class NoteStore(DatabaseConnection):
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT unnest(allowed_projects) AS project FROM surfaces "
-                "WHERE trust = 'restricted' AND status = 'approved'"
+                "WHERE trust <> 'full' AND status = 'approved'"
             ).fetchall()
         return [cast(str, r["project"]) for r in rows if r["project"]]
 
@@ -257,7 +260,7 @@ class NoteStore(DatabaseConnection):
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT allowed_projects FROM surfaces "
-                "WHERE trust = 'restricted' AND status = 'approved'"
+                "WHERE trust <> 'full' AND status = 'approved'"
             ).fetchall()
         return [[cast(str, p) for p in (r["allowed_projects"] or []) if p] for r in rows]
 
@@ -453,9 +456,9 @@ def select_board_notes(
         "(type IN ('user','feedback','reference') OR project = %s)",
     ]
     params: list[Any] = [owner_id, project]
-    if audience is not None:
-        clauses.append("audience = %s")
-        params.append(audience)
+    tier_sql, tier_args = note_scope_sql(audience)
+    clauses += tier_sql
+    params += tier_args
     if exclude_project_notes:
         clauses.append("NOT (type = 'project' AND lower(project) = ANY(%s))")
         params.append(exclude_project_notes)

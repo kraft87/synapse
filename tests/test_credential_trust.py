@@ -218,13 +218,13 @@ def test_the_declared_role_lands_as_declared(clean, db_url):
     assert st.known and st.restricted and st.project_filter == ["work-a"]
 
 
-def test_an_unstated_role_enrolls_restricted(clean, db_url):
+def test_an_unstated_role_enrolls_work_safe(clean, db_url):
     """A client that never asked "personal or work?" must not resolve it to full access.
     The human default lives in the install prompt; the machine default is narrow."""
     idp = _FakeIdP()
     with _client(db_url, idp=idp) as client:
         r = client.post("/surfaces/enroll", json=_enroll_body())
-    assert r.json()["surface"]["trust"] == "restricted"
+    assert r.json()["surface"]["trust"] == "work-safe"
 
 
 def test_a_restricted_enrollment_inherits_the_existing_work_scope(clean, db_url):
@@ -258,7 +258,7 @@ def test_enrollment_does_not_bind_to_the_self_reported_label(clean, db_url):
     with _client(db_url, idp=idp) as client:
         out = client.post("/surfaces/enroll", json=_enroll_body(label="laptop")).json()
     assert out["surface"]["surface_id"] != "trusted-host"
-    assert out["surface"]["trust"] == "restricted"  # not the row it named
+    assert out["surface"]["trust"] == "work-safe"  # not the row it named
     assert resolve_caller(db_url, token_hash_hex=token_hash("trusted-tok")).trust == "full"
 
 
@@ -329,7 +329,7 @@ def test_revoke_kills_the_credential_on_the_next_call(clean, db_url):
     row = clean.execute(
         "SELECT status, trust, token_hash FROM surfaces WHERE surface_id = %s", (sid,)
     ).fetchone()
-    assert row == ("revoked", "restricted", None)
+    assert row == ("revoked", "work-safe", None)
 
 
 def test_the_list_needs_the_admin_gate(clean, db_url):

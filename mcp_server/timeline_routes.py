@@ -160,12 +160,12 @@ def _recent_events(
 ) -> list[dict[str, Any]]:
     """Pure time-window read (no embeddings): the session-start milestones feed.
 
-    ``allowed_projects`` (schema 053) is the board's restricted-surface filter. There is
-    deliberately no ``audience`` column on timeline_events — it already carries `domain`
-    (038), which fails OPEN, and a second overlapping label with the opposite fail
-    semantics would drift. The project allowlist is the filter instead, and
-    ``project = ANY(...)`` excludes NULL-project events by construction: an unlabeled
-    event has no provenance to clear it, so it stays off restricted boards.
+    ``allowed_projects`` (schema 053) is the board's filter for a work-safe credential:
+    ``project = ANY(...)``, which excludes NULL-project events by construction. Under
+    the label rule (``surfaces.serve_labelled``) the event must also carry the
+    ``work-safe`` label of schema 072, and the ``*`` scope drops the project test; the
+    predicate is ``surfaces.episode_scope_sql``, the same one episodes use. `domain`
+    (038) is a different axis and is not read here.
 
     ``own_surface`` (schema 057) also admits events whose source turn the calling
     surface ingested itself; the gate copies that stamp onto the event at write time.

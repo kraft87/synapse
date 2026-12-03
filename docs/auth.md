@@ -100,7 +100,8 @@ service, a container):
 /synapse-devices mint "<label>" [--full] [--projects a,b]
 ```
 
-Defaults to restricted, inheriting the project scope other restricted devices already have.
+Defaults to work-safe, inheriting the project scope other work-safe devices already have
+(`--projects '*'` is every project; see [Two trust levels](#two-trust-levels)).
 The token prints once. On the target machine, run `synapse login --token`. Use a
 `SYNAPSE_INGEST_TOKEN` environment variable only where there is no config file to hold it,
 such as a service or container.
@@ -119,13 +120,86 @@ answered it is the person who just authenticated.
 - **personal** (default): full trust. The single-user common case is a machine that should
   see everything, and a default that makes the normal path silently useless gets worked
   around rather than understood.
-- **work**: restricted. Work-safe notes plus an allowlist of projects, so personal memory is
+- **work**: work-safe (released clients send its old name, `restricted`). Work-safe notes
+  plus an allowlist of projects, so personal memory is
   never served on employer-owned hardware.
 
-The narrow default lives one layer down: the *server* treats an unstated role as restricted.
-Human says nothing means personal; software says nothing means restricted.
+The narrow default lives one layer down: the *server* treats an unstated role as work-safe.
+Human says nothing means personal; software says nothing means work-safe.
+
+## Two trust levels
+
+A credential has one of two trust levels (schema 073). The level names the audience the
+credential may read.
+
+| Trust | Reads |
+| --- | --- |
+| `full` | Everything. |
+| `work-safe` | With `SYNAPSE_SERVE_LABELLED` off (the default): what the tables in the next section say, the serve this level has always had. With it on: only items labelled `work-safe`, inside the credential's project scope, plus its own uploads. |
+
+`work-safe` was called `restricted` before schema 073. It is the same level: 073 renames
+the stored rows, and for one release the server reads the old spelling wherever it comes
+in (a row the migration has not reached, the `trust` field released clients send to
+enroll or mint, an OAuth claim). Replies keep saying `restricted` while the switch is off,
+and always for a caller with no credential, because released clients key their
+not-enrolled notice on that word. The rest of this document says "restricted" where it
+describes the serve with the switch off.
+
+A credential is minted per harness install: one coding agent on one machine. A machine can
+hold a `full` credential for one harness and a `work-safe` one for another.
+
+**Project scope** is `allowed_projects`: a list of projects, or the single entry `*` for
+every project (`synapse-admin mint <label> --projects '*'`). An empty list is no project.
+`*` counts only with the switch on; with it off it is an ordinary entry that matches no
+project. A credential minted without a stated scope inherits the union of the other
+work-safe credentials' lists (never `*`), so state the projects for a credential whose
+scope must not follow the others'.
+
+### The label rule (`SYNAPSE_SERVE_LABELLED=1`)
+
+One rule for every kind of item: **it is served iff it is labelled `work-safe` AND its
+project is in the credential's scope.** An unlabelled item is never served.
+
+| Item | Label | Project test with a list | With `*` |
+| --- | --- | --- | --- |
+| Episodes (recall, `recall_full_turns`, `fetch`, `fetch_session`, the board's counts) | `episodes.audience` (schema 072) | `project` in the list | none; an episode with no project is in scope |
+| Timeline events (board, `/timeline/recent`) | `timeline_events.audience` (072) | `project` in the list | none |
+| Preferences (`/preferences/top`, the board's block) | `preferences.audience` (072) | `project` in the list | none |
+| Notes (board, recall, `fetch`) | `notes.audience` (053) | `project` in the list, so a note with no project is out | none |
+| KG facts | `kg_relationships.audience` (066), with no fall-through for facts from before 066 | every source project in the list (056) | none; the label alone decides |
+| Web research | `web_artifacts.audience` (063) | none: web research has no project | none |
+
+The credential's own uploads stay readable whatever their label (schema 057), as before.
+Full trust is not affected by the switch.
+
+**Where the labels come from.** The poller labels every episode, newest first, from its
+whole text (the user's words, the reply, and every tool result quoted in the turn), in
+overlapping windows; one private window makes the turn `personal`. A timeline event takes
+the label of the episode it was written from; an event with no such episode, and every
+preference, is labelled from its own text. The rules are the KG fact labeller's: health,
+private relationships, **career moves (job search, applications, recruiters, interviews,
+offers, salary, opinions about the employer)**, personal life and money, secrets, and
+general knowledge on a private subject are `personal`. Rewriting an item's text clears its
+label, so it is judged again before it is served. Notes are not labelled from their text:
+a note's label is the one `remember` gave it (see "Open points" in the audience-scoping
+spec).
+
+**Coverage.** `synapse-admin labels` prints, per kind, how many items are `work-safe`,
+`personal` and still pending. `synapse-admin labels --run [--workers N]` (in the poller's
+container, which has the LLM settings) works through the backlog; it can be stopped and
+started again. In the poller, `SYNAPSE_EPISODE_AUDIENCE_BATCH`, `_CALLS` and `_WORKERS`
+set how much one maintenance cycle labels.
+
+**Rollout.** Leave the switch off until `synapse-admin labels` shows nothing pending,
+then set `SYNAPSE_SERVE_LABELLED=1` on the MCP server. With the switch off, a work-safe
+credential is served by project and not by label, so **do not mint a work-safe credential
+for a harness that sends what it reads to a party outside your control until the switch
+is on.** The server cannot enforce this for you: with the switch off it has no rule that
+tells such a credential from a work laptop's.
 
 ## What a restricted machine is served
+
+This is the serve of a work-safe credential with `SYNAPSE_SERVE_LABELLED` off, the default.
 
 | Path | Notes | Episodes / timeline | KG facts |
 | --- | --- | --- | --- |

@@ -11,6 +11,64 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-03 — trust: two levels, a label on every item, one serving rule behind a switch
+
+**What changed**
+
+- **Two trust levels, `full` and `work-safe`.** Schema 073 renames `restricted`. It is the
+  same level; the server reads the old spelling for one release (stored rows, the `trust`
+  field released clients send, OAuth claims), and replies still say `restricted` until
+  the switch below is on. No client change.
+- **Every episode, timeline event and preference gets an audience label** (schema 072),
+  as notes, web research and KG facts already have. The poller labels every episode from
+  its whole text, newest first; a timeline event takes its source episode's label; the
+  rest and the preferences are labelled from their own text. Job search, interviews,
+  recruiters, offers, salary and career moves are `personal`. A rewritten text loses its
+  label and is judged again.
+- **`SYNAPSE_SERVE_LABELLED`, off by default.** Off: a work-safe credential is served
+  exactly as a restricted one was. On: one rule for every kind of item, served iff
+  labelled `work-safe` AND its project is in the credential's scope, own uploads
+  excepted, nothing unlabelled. Scope is `allowed_projects`, or `*` for every project.
+- **`synapse-admin labels`** prints coverage per kind (work-safe, personal, pending);
+  `--run --workers N` works through the backlog. Poller knobs:
+  `SYNAPSE_EPISODE_AUDIENCE_BATCH` / `_CALLS` / `_WORKERS`.
+- With the switch on, a note's label no longer follows credential scopes (rule 3 of the
+  audience precedence is off), so widening one scope cannot relabel later notes.
+
+**What to do**
+
+1. Let the image deploy. Nothing is served differently: the switch is off.
+2. Apply `schema/072_audience_labels.sql`, then `schema/073_work_safe_trust.sql`
+   (`scripts/apply_schema.sh`). Image first, then the files. Both are optional for boot.
+3. Watch `synapse-admin labels` (run it in the poller's container). To go faster, raise
+   the poller knobs or run `synapse-admin labels --run --workers 4` there.
+4. When nothing is pending, set `SYNAPSE_SERVE_LABELLED=1` on the MCP server.
+5. Only then mint a work-safe credential for a harness that sends what it reads outside
+   your control, with its projects stated (`synapse-admin mint <label> --projects <p>`).
+
+**What was proven**
+
+- With the switch off, every scope predicate is the pre-change SQL text, the filter values
+  have their old types, and wiping or flipping every new label changes nothing a work-safe
+  credential is served on any read path (tests).
+- With the switch on, a credential scoped to one project is served no item that is
+  labelled personal or not labelled, on recall, full turns, fetch, session fetch, board
+  counts, timeline, preferences, notes and facts; `*` serves by label alone.
+- Local scratch Postgres only. Nothing was applied to or read from production.
+
+**Still open**
+
+- Notes are not labelled from their text: a `work-safe` note of an in-scope project is
+  served as labelled. A demote-only content check for notes is the follow-up.
+- With the switch on, a note written on a full-trust machine is `personal` unless
+  `remember` is given `audience`.
+- A work-safe credential's `remember` is reconciled against `work-safe` notes of every
+  project, not only its scope.
+- The cost and duration of labelling the existing store are not measured; the classifier's
+  agreement on whole-turn windows is not measured either (the rules are the fact
+  labeller's, measured on single facts).
+- The old serving path and the `restricted` spelling are removed in a later release.
+
 ## 2026-11-16 — hermes: a turn that grows is uploaded once (plugin 0.24.23)
 
 **What changed**

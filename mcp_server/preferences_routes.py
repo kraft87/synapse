@@ -37,7 +37,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ingestion import pg_pool
-from ingestion.surfaces import UNKNOWN_SURFACE, SurfaceTrust
+from ingestion.surfaces import UNKNOWN_SURFACE, SurfaceTrust, all_projects, labelled
 from mcp_server.http_helpers import err, unauthorized
 
 logger = logging.getLogger(__name__)
@@ -83,13 +83,20 @@ def _top_rows(
     here (schema 057): a preference carries only its FIRST turn's ``source_ref``, and
     ``merge_preference_text`` folds detail from later turns into the stored text without
     recording where it came from, so that ref cannot prove which device the text is
-    from."""
+    from.
+
+    Under the label rule (``surfaces.serve_labelled``) a preference must also be labelled
+    ``work-safe`` (schema 072; the label is cleared whenever a merge rewrites the text),
+    and the ``*`` scope drops the project test. On a database without 072 that statement
+    fails and the caller serves nothing."""
     sql = (
         "SELECT id, pref, polarity, assert_count, left(first_seen::text, 10) AS since "
         "FROM preferences WHERE owner_id = %s AND t_invalid IS NULL"
     )
     params: list[Any] = [_OWNER]
-    if allowed_projects is not None:
+    if labelled(allowed_projects):
+        sql += " AND audience = 'work-safe'"
+    if allowed_projects is not None and not all_projects(allowed_projects):
         sql += " AND project = ANY(%s)"
         params.append(allowed_projects)
     sql += " ORDER BY assert_count DESC, last_asserted DESC LIMIT %s"

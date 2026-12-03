@@ -80,9 +80,15 @@ class RecallFactAudienceMixin:
         self._owner_seeds_at = time.monotonic()
         return list(self._owner_seeds)
 
-    def _scope_predicates(self, conn: Any, aliases: tuple[str, ...]) -> str:
+    def _scope_predicates(
+        self, conn: Any, aliases: tuple[str, ...], allowlist: list[str] | None = None
+    ) -> str:
         """:func:`scope_predicate` for each of ``aliases``, ANDed: the restricted rule over
         both sides of a supersession pair (056, plus 066's label where the database has it).
-        Raises :class:`FactAudienceUnknown` unless the probe says 066 is applied."""
+        Raises :class:`FactAudienceUnknown` unless the probe says 066 is applied.
+        ``allowlist`` is the caller's allowlist, which carries the label rule when it is
+        on (``kg_pg.scope_predicate``)."""
         aud = self._fact_audience_on(conn, restricted=True)
-        return " AND ".join(scope_predicate(a, fact_audience=aud) for a in aliases)
+        return " AND ".join(
+            scope_predicate(a, fact_audience=aud, allowlist=allowlist) for a in aliases
+        )

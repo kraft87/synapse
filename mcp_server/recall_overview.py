@@ -482,7 +482,7 @@ class RecallOverviewMixin:
             "n_dup_passages": passage_stats.get("n_dup_passages", 0),
             # Trust verdict (schema 053): a restricted serve is narrower by design, so
             # the metrics have to say which regime produced these numbers.
-            "trust": st.trust,
+            "trust": st.reported,
         }
         # Self-exclusion observability: keys present ONLY when the hook delivered a
         # session id, so hookless traffic (bench, dashboard) keeps the lean envelope

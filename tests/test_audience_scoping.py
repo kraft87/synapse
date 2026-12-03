@@ -111,7 +111,7 @@ def test_registered_surfaces_resolve_to_their_row(clean, db_url):
     assert full.project_filter is None and full.audience_filter is None
 
     work = lookup_surface(db_url, "work-host")
-    assert work.trust == "restricted" and work.known and work.restricted
+    assert work.trust == "work-safe" and work.known and work.restricted
     assert work.project_filter == ["alpha", "beta"]
     assert work.audience_filter == "work-safe"
 

@@ -359,7 +359,7 @@ async def test_the_verifier_stamps_a_device_with_its_resolved_row(credentialed):
     assert tok.claims == {
         "kind": "device",
         "surface_id": "dev-work",
-        "trust": "restricted",
+        "trust": "work-safe",
         "allowed_projects": ["w"],
     }
     assert await v.verify_token("revoked-device") is None
