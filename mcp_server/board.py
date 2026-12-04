@@ -552,7 +552,7 @@ def build_board(
         "event_ids": [int(e["id"]) for e in events if e.get("id") is not None],
         # Told to the caller so an unexpectedly thin board is diagnosable as "this host
         # isn't registered" instead of "memory is empty". It reveals nothing filtered.
-        "trust": st.trust,
+        "trust": st.reported,
     }
     if notice:
         out["warnings"] = [notice]
@@ -654,7 +654,7 @@ def register(
         want = wanted_parts(request.query_params.get("parts"))
         note_ignored_surface(request.query_params.get("surface"), "http.context")
         trust = resolve_trust(request) if resolve_trust is not None else UNKNOWN_SURFACE
-        reply: dict[str, Any] = {"status": "ok", "trust": trust.trust}
+        reply: dict[str, Any] = {"status": "ok", "trust": trust.reported}
         serve = board_serves.Serve(
             trust=trust,
             project=project,

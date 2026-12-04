@@ -40,6 +40,7 @@ os.environ["SYNAPSE_DB_URL"] = DB_URL
 # parallel workers. Pure-Python test files are left untagged and fan out freely.
 _DB_FILES = {
     "test_db.py",
+    "test_note_label_db.py",
     "test_episode_append_db.py",
     "test_poller.py",
     "test_schema.py",
@@ -99,6 +100,8 @@ _DB_FILES = {
     "test_serving_notice.py",
     "test_root_surface_lane.py",
     "test_own_surface_episodes.py",
+    "test_audience_labels_db.py",
+    "test_label_rule_db.py",
     "test_config_scope.py",
     "test_local_tz_dates.py",
     "test_pg_pool.py",

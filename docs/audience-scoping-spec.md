@@ -78,11 +78,13 @@ the backfill script).
 
 ### 2. Timeline
 
-**No** `audience` column on `timeline_events`. It already has `domain
-IN ('personal','technical')` (038), which fails open (NULL) — adding a second
-overlapping label with opposite fail semantics invites drift. Instead: the board's
-last-7-days digest for a restricted surface filters events by the surface's project
-allowlist, excluding NULL project (fail-closed). `domain` is only a tag on the event: no
+Until schema 072 `timeline_events` had no `audience` column: it already has `domain
+IN ('personal','technical')` (038), which fails open (NULL), and a second overlapping
+label was judged to invite drift. The board's last-7-days digest for a restricted surface
+filters events by the surface's project allowlist, excluding NULL project (fail-closed).
+Schema 072 adds the column after all, for the label rule (section 2c): a project
+allowlist cannot keep a personal event of an allowlisted project off the board, and
+`domain` is a topic tag written by the timeline gate, never a serving rule. `domain` is only a tag on the event: no
 serving rule reads it (the dashboard's Timeline page filters on it, as an operator view).
 
 ### 2b. Knowledge-graph facts: one memory, a label on each fact
@@ -97,6 +99,104 @@ labelled. A `personal` fact is never served on a restricted surface. A fact writ
 marked it `work-safe`; a fact from before 066 that was never labelled follows its provenance
 alone. A restricted read serves no facts unless the label exists, so a database without 066
 never falls back to provenance alone.
+
+### 2c. Two trust levels and the label rule (schema 072, 073)
+
+Sections 1 to 2b grew one filter per kind of item: a tier on notes, a project allowlist on
+episodes, timeline events and preferences, provenance plus a label on facts, a label on
+web research. That serves a work laptop well and nothing else: a turn in an allowlisted
+project is served whole, whatever it quotes (a memory search made in a work project puts
+its results into that project's turn), and timeline events and preferences have no
+sensitivity test at all. A credential for a harness that must never see personal material
+needs every kind of item to pass the same test.
+
+**Trust.** Two levels: `full` and `work-safe` (073 renames `restricted`). Trust names the
+audience a credential may read. The level and the audience label share a spelling and are
+different columns; the code keeps a constant for each (`WORK_SAFE_TRUST`,
+`RESTRICTED_AUDIENCE`) and never compares one with the other.
+
+**The rule.** For a work-safe credential, an item is served iff it is labelled `work-safe`
+AND its project is in the credential's scope. Unlabelled is never served. The credential's
+own uploads stay readable. Scope is `allowed_projects`: a list, or `*` for every project
+(then an item with no project is in scope too, and a fact needs only its label). An empty
+list is nothing. Web research has no project: label only.
+
+**Labels on everything (072).** `episodes`, `timeline_events` and `preferences` get
+`audience`, `label_version` and `label_model`, NULL until labelled, cleared by a trigger
+whenever the text is rewritten.
+
+- *Episodes* are labelled from their whole text in overlapping windows
+  (`ingestion/episode_audience.py`); one private window makes the turn `personal`. Every
+  episode is labelled, newest first, whatever its project, because a scope can be widened
+  later. A turn too long to read is `personal`.
+- *Timeline events* take their source episode's label when `source_ref` is `ep:<id>` and
+  that episode has a classifier verdict; otherwise they are labelled from their own text.
+- *Preferences* are labelled from their own text: a merge rewrites it with no record of
+  which turn each part came from.
+- The rules are the fact labeller's prompt (P1 to P6): job search, interviews,
+  recruiters, offers, salary and career moves are `personal` (P3).
+
+**Rollout switch.** `SYNAPSE_SERVE_LABELLED`, off by default. Off, a work-safe credential
+is served exactly as a restricted surface was before 072: no read path looks at the new
+labels, and the SQL is the old SQL (tests pin the text). On, the rule above replaces the
+per-kind filters for every work-safe credential, the work laptop included. A later
+release removes the old path and the switch. Until the switch is on, do not mint a
+work-safe credential for a harness that passes what it reads to a party outside the
+owner's control; no cheap server-side guard exists for this, because with the switch off
+nothing distinguishes that credential from a work laptop's.
+
+**Note labels no longer follow scopes.** Precedence rule 3 (a project some restricted
+surface reads makes a note `work-safe`) ties a note's label to the scopes that exist when
+it is written. Under the label rule, adding a project to one credential's scope would
+then relabel every later note of that project for all credentials. With the switch on,
+rule 3 is off: a note is `work-safe` only when `remember` is told so (rule 1) or a
+work-safe credential wrote it (rule 2). With the switch off, rule 3 works as before.
+
+**Notes under the label rule (schema 074).** `notes.audience` is not a statement about
+the text unless the user made it: rule 2 (the writing device) and rule 3 and the 053
+backfill (the project) filled it without reading the note. So the rule does not test it
+directly.
+
+- `notes.content_audience` / `label_version` / `label_model`: the verdict of the episode
+  classifier on hook and body (`ingestion/note_audience.py`, the episode labeller on
+  another table). A trigger clears it when hook or body is rewritten.
+- `notes.audience_source`: `explicit` when `audience` was passed to `remember()`,
+  `derived` otherwise. NULL on rows older than 074, read as derived: no stored evidence
+  says which rows were stated (the audience backfill script applied reviewed proposals
+  without marking them, `notes_history` records that an audience changed and not who
+  decided, and the remember metrics record the audience and not whether it was passed).
+- The served label is `CASE WHEN audience_source = 'explicit' THEN audience ELSE
+  content_audience END` (`surfaces.NOTE_LABEL_SQL`). A stated audience wins over the
+  classifier in both directions; anything else follows the text; no verdict is no serve.
+- `notes.audience` itself is never rewritten by the labeller, so with the switch off
+  every caller is served what it was served before, and the switch can be turned off
+  again.
+- A restatement that passes `audience` makes the note's audience stated. One that does
+  not keeps the stored audience and its source (the existing rule: rephrasing never
+  reclassifies).
+- `work-safe` is a statement only from a full-trust caller. A credential that is limited
+  to work-safe memory must not decide what is work-safe: its `audience="work-safe"` is
+  stored as before but recorded `derived`, and its rewrite of any note sets the source
+  to `derived`, so no text it wrote is served before the classifier has read it.
+  `personal` only narrows and is a statement from any caller.
+- `notes_history` gains `audience_source`, so an old version shows whether its audience
+  was stated. The verdict is not kept there (it is a function of the text the row
+  holds), and writing a verdict adds no history row.
+
+**The write side under the label rule.** A work-safe credential's `remember` is matched
+with its notes filter (`SurfaceTrust.audience_filter`, a `ScopedAudience`), so only
+notes it could be served are candidates for the confirm call, an update or a
+retirement. With the switch off the match is the `work-safe` tier, as before.
+
+**Mint under the label rule.** A mint or enroll without stated projects gets an empty
+scope. Inheriting the other credentials' union stays the behaviour with the switch off.
+
+**Open points.**
+
+- *A note is not served between a write and its classification.* That holds for the
+  credential that wrote it too. The poller's next maintenance cycle closes the gap.
+- *Skills.* `/skills/*` matches project names literally, so the `*` scope is served no
+  project skill.
 
 ### 3. Trust — a surface is a CREDENTIAL, not a hostname (schema 054)
 

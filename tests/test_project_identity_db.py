@@ -210,7 +210,7 @@ def test_with_case_variants_touches_restricted_allowlists_only(key):
     assert wider.allowed_projects == ("Alpha", "alpha")
     assert (wider.surface_id, wider.trust, wider.known, wider.credential_bound) == (
         "dev-r",
-        "restricted",
+        "work-safe",
         True,
         True,
     )

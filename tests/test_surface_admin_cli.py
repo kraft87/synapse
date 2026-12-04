@@ -43,9 +43,9 @@ def test_bootstrap_prints_the_token_and_where_to_paste_it(minted, capsys):
     assert minted == [("postgresql://x/y", "audit-host", "full", [])]
 
 
-def test_mint_still_defaults_to_restricted(minted, capsys):
+def test_mint_defaults_to_work_safe(minted, capsys):
     assert surface_admin.main(["--db-url", "postgresql://x/y", "mint", "laptop"]) == 0
-    assert minted == [("postgresql://x/y", "laptop", "restricted", None)]
+    assert minted == [("postgresql://x/y", "laptop", "work-safe", None)]
     assert "SYNAPSE_INGEST_TOKEN" in capsys.readouterr().out
 
 

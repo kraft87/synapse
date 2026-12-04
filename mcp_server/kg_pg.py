@@ -53,6 +53,7 @@ from psycopg.rows import class_row
 
 from ingestion.bm25_sql import bm25_filter
 from ingestion.embedding import embed_dims
+from ingestion.surfaces import all_projects, labelled
 
 # Embedding width for the halfvec casts below — must match the provisioned schema
 # (and its HNSW index expressions) verbatim. Default 2048 (Voyage prod, unchanged).
@@ -105,7 +106,9 @@ class _SeedRow:
 FACT_AUDIENCE_CUTOVER_KEY = "fact_audience_legacy_max_id"
 
 
-def scope_predicate(alias: str = "", *, fact_audience: bool = True) -> str:
+def scope_predicate(
+    alias: str = "", *, fact_audience: bool = True, allowlist: list[str] | None = None
+) -> str:
     """The restricted-surface serving rule over ``kg_relationships`` (schema 056, 066).
 
     Provenance (056): a fact is servable to a restricted caller iff its source-project
@@ -134,11 +137,22 @@ def scope_predicate(alias: str = "", *, fact_audience: bool = True) -> str:
     rule. Shapes pg_search 0.23.2 rejects with "Unsupported query shape":
     ``coalesce(<boolean OR>, false)`` and ``CASE ... THEN <boolean>``.
 
-    One ``%s`` placeholder either way: the allowlist as a list.
+    ``allowlist`` is the caller's allowlist. When it carries the label rule
+    (``surfaces.labelled``) the legacy clause is gone: the fact must be labelled
+    ``work-safe``, whenever it was written, and an unlabelled fact is never served. With
+    every project in scope (``surfaces.all_projects``) the label alone decides, and the
+    provenance test is replaced by one that only consumes the parameter. The label rule
+    holds whatever ``fact_audience`` says.
+
+    One ``%s`` placeholder in every form: the allowlist as a list.
     """
     p = f"{alias}." if alias else ""
     col = f"{p}source_projects"
     rule = f"{col} IS NOT NULL AND cardinality({col}) > 0 AND {col} <@ %s::text[]"
+    if all_projects(allowlist):
+        return f"%s::text[] IS NOT NULL AND {p}audience = 'work-safe'"
+    if labelled(allowlist):
+        return f"{rule} AND {p}audience = 'work-safe'"
     if not fact_audience:
         return rule
     return (
@@ -215,7 +229,11 @@ def search_kg_postgres(
     restricted = allowed_projects is not None
     # Spliced into the full-trust statements as "" so their text is unchanged; a
     # restricted call appends the predicate and its one bound allowlist parameter.
-    scope_sql = f"  AND {scope_predicate(fact_audience=fact_audience)} " if restricted else ""
+    scope_sql = (
+        f"  AND {scope_predicate(fact_audience=fact_audience, allowlist=allowed_projects)} "
+        if restricted
+        else ""
+    )
     scope_args: tuple[Any, ...] = (allowed_projects,) if restricted else ()
     # Likewise "" with no flagged owner: the seed statement then reads as it always did.
     owner_sql = "  AND uuid <> ALL(%s::text[]) " if exclude_seeds else ""
@@ -255,7 +273,7 @@ def search_kg_postgres(
             "  FROM kg_relationships "
             "  WHERE t_invalid IS NULL AND fact_embedding IS NOT NULL "
             "    AND owner_id = %s AND web_artifact_id IS NULL "
-            f"   AND {scope_predicate(fact_audience=fact_audience)}"
+            f"   AND {scope_predicate(fact_audience=fact_audience, allowlist=allowed_projects)}"
             ") SELECT uuid, fact, t_valid, ongoing, last_supported_at FROM cand "
             "ORDER BY dist LIMIT %s",
             (emb_s, owner_id, allowed_projects, limit * 3),
@@ -278,7 +296,9 @@ def search_kg_postgres(
     if safe:
         bm25_where = ["owner_id = %s", "t_invalid IS NULL", "web_artifact_id IS NULL"]
         if restricted:
-            bm25_where.append(scope_predicate(fact_audience=fact_audience))
+            bm25_where.append(
+                scope_predicate(fact_audience=fact_audience, allowlist=allowed_projects)
+            )
         cur = conn.cursor(row_factory=class_row(_ScoredFactRow))
         cur.execute(
             "SELECT uuid, fact, t_valid, ongoing, last_supported_at, paradedb.score(id) AS sc "

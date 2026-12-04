@@ -283,8 +283,11 @@ def classify_batch(
     *,
     model: str | None = None,
     health: CycleHealth | None = None,
+    prompt: str | None = None,
 ) -> dict[int, FactVerdict]:
-    """Verdicts for ``rows`` (``id`` and ``fact``), by row id. A usage limit propagates (the
+    """Verdicts for ``rows`` (``id`` and ``fact``), by row id. ``prompt`` replaces
+    :data:`PROMPT` (it must carry the same ``{facts}`` slot and reply shape); the episode
+    labeller passes its own (:mod:`ingestion.episode_audience`). A usage limit propagates (the
     caller stops there). A call that fails, or a reply that does not validate or does not
     name each line exactly once (:func:`_names_each_line_once`), is split in halves and each
     half classified on its own, down to single facts, so one bad reply or one fact that
@@ -300,7 +303,7 @@ def classify_batch(
         reply = structured_call(
             llm,
             output_model=FactAudienceReply,
-            base_prompt=PROMPT.replace("{facts}", render(rows)),
+            base_prompt=(prompt or PROMPT).replace("{facts}", render(rows)),
             model=model or stage_model(STAGE),
             max_tokens=4096,
             max_attempts=2,
@@ -316,11 +319,16 @@ def classify_batch(
     health.streak += 1
     if health.streak >= health.limit:
         raise ClassifierDown(f"{health.streak} classifier calls in a row failed: {why}")
-    return _split(llm, rows, model, health, why)
+    return _split(llm, rows, model, health, why, prompt)
 
 
 def _split(
-    llm: Any, rows: list[dict[str, Any]], model: str | None, health: CycleHealth, why: str
+    llm: Any,
+    rows: list[dict[str, Any]],
+    model: str | None,
+    health: CycleHealth,
+    why: str,
+    prompt: str | None = None,
 ) -> dict[int, FactVerdict]:
     """The verdicts for ``rows`` after a call over them failed: each half on its own, or,
     for one fact, ``personal``."""
@@ -330,8 +338,8 @@ def _split(
         return {rows[0]["id"]: FactVerdict(DEFAULT_AUDIENCE, "error")}
     half = len(rows) // 2
     return {
-        **classify_batch(llm, rows[:half], model=model, health=health),
-        **classify_batch(llm, rows[half:], model=model, health=health),
+        **classify_batch(llm, rows[:half], model=model, health=health, prompt=prompt),
+        **classify_batch(llm, rows[half:], model=model, health=health, prompt=prompt),
     }
 
 
@@ -341,7 +349,7 @@ def _split(
 # label for.
 _RESTRICTED_PROJECTS_SQL = """
 SELECT DISTINCT unnest(allowed_projects) AS project FROM surfaces
-WHERE trust = 'restricted' AND status = 'approved'
+WHERE trust <> 'full' AND status = 'approved'
 """
 
 # Tier 1: live facts inside the union of the registered allowlists, newest first.
@@ -479,9 +487,11 @@ def label_pending(
     calls: int = DEFAULT_CALLS,
     model: str | None = None,
     key: str = "",
+    force: bool = False,
 ) -> LabelStats:
     """Label up to ``batch * calls`` unlabelled facts, ``batch`` per classifier call. Each
     call runs with no connection held, and each call's labels are committed together.
+    ``force`` labels even when no device can be served facts (the operator's backfill).
 
     A usage limit, or a backend that fails call after call (:class:`ClassifierDown`), ends
     the cycle with what was written kept and the rest NULL (``stats.stopped``; the poller
@@ -495,7 +505,7 @@ def label_pending(
             stats.skipped = "schema 066 not applied"
             return stats
         reachable = restricted_projects(conn)
-        if not reachable:
+        if not reachable and not force:
             stats.skipped = "no restricted device can be served facts"
             return stats
         rows = pending(conn, batch * calls, reachable)

@@ -7,6 +7,12 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ingestion.db_connection import _EMBED_DIMS, DatabaseConnection, _vector_literal
+from ingestion.surfaces import (
+    DERIVED_SOURCE,
+    EXPLICIT_SOURCE,
+    NOTE_LABEL_PROBE,
+    note_scope_sql,
+)
 
 
 class NoteStore(DatabaseConnection):
@@ -23,13 +29,15 @@ class NoteStore(DatabaseConnection):
         decision reads this.
 
         ``audience`` narrows to one tier IN SQL, so a caller that may not see the other
-        tier never receives a row of it, not even to discard. None reads both."""
+        tier never receives a row of it, not even to discard. None reads both. A
+        work-safe-trust caller's value also carries its project list
+        (``surfaces.note_scope_sql``, the one place the notes predicate is spelled)."""
         vlit = _vector_literal(embedding)
         clauses = ["owner_id = %s", "superseded_by IS NULL", "embedding IS NOT NULL"]
         params: list[Any] = [vlit, owner_id]
-        if audience is not None:
-            clauses.append("audience = %s")
-            params.append(audience)
+        tier_sql, tier_args = note_scope_sql(audience)
+        clauses += tier_sql
+        params += tier_args
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT id, hook, body, type, project, audience, "  # nosec B608 — _EMBED_DIMS is a validated int; the WHERE clauses are literals with bound params
@@ -77,9 +85,9 @@ class NoteStore(DatabaseConnection):
             "(type IN ('user','feedback','reference') OR project = %s)",
         ]
         params: list[Any] = [vlit, owner_id, project]
-        if audience is not None:
-            clauses.append("audience = %s")
-            params.append(audience)
+        tier_sql, tier_args = note_scope_sql(audience)
+        clauses += tier_sql
+        params += tier_args
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT id, hook, body, type, project, audience, updated_at, "  # nosec B608 — _EMBED_DIMS is a validated int; the WHERE clauses are literals with bound params
@@ -103,15 +111,42 @@ class NoteStore(DatabaseConnection):
         embed_model: str | None,
         source_ref: str | None,
         audience: str | None = None,
+        audience_source: str | None = None,
     ) -> int:
         """Append one live note. Returns the new row id. NULL embedding is allowed
         (keyless dev/test; dedup KNN simply skips such rows).
 
         ``audience=None`` leaves the column at its schema default ('personal') — the
         fail-closed tier. Callers that know better (remember(), the backfill apply)
-        pass it explicitly; see ingestion/surfaces.derive_audience for the rule."""
+        pass it explicitly; see ingestion/surfaces.derive_audience for the rule.
+
+        ``audience_source`` (schema 074) records whether that audience was stated
+        (``explicit``) or produced by a rule (``derived``). It is stored once the column
+        exists; before 074 the note is written as it always was."""
         vlit = _vector_literal(embedding)
         with self._conn() as conn:
+            if audience_source is not None and NOTE_LABEL_PROBE.ready(conn, self._url):
+                row = conn.execute(
+                    "INSERT INTO notes "  # nosec B608 — _EMBED_DIMS is a validated int, not user input
+                    "(owner_id, project, type, hook, body, embedding, embed_model, "
+                    " source_ref, audience, audience_source) "
+                    f"VALUES (%s,%s,%s,%s,%s,%s::halfvec({_EMBED_DIMS}),%s,%s,"
+                    "COALESCE(%s,'personal'),%s) RETURNING id",
+                    (
+                        owner_id,
+                        project,
+                        type,
+                        hook,
+                        body,
+                        vlit,
+                        embed_model if embedding is not None else None,
+                        source_ref,
+                        audience,
+                        audience_source,
+                    ),
+                ).fetchone()
+                assert row is not None, "INSERT ... RETURNING returned nothing"
+                return cast(int, row["id"])
             row = conn.execute(
                 "INSERT INTO notes "  # nosec B608 — _EMBED_DIMS is a validated int, not user input
                 "(owner_id, project, type, hook, body, embedding, embed_model, "
@@ -143,6 +178,7 @@ class NoteStore(DatabaseConnection):
         embed_model: str | None,
         audience: str | None = None,
         if_audience: str | None = None,
+        audience_source: str | None = None,
     ) -> bool:
         """A restated note: refresh hook/body/embedding in place and bump updated_at
         (the note keeps its id — the board line just gets the newer phrasing). Returns
@@ -155,7 +191,14 @@ class NoteStore(DatabaseConnection):
         ``if_audience`` is the tier the caller READ on this note. When given, the write
         lands only if the note is still live and still in that tier, so a tier change (or
         a retirement) that happened after the read is never overwritten with text meant
-        for the other tier. The caller then writes the text as a note of its own."""
+        for the other tier. The caller then writes the text as a note of its own.
+
+        ``audience_source`` (schema 074, once the column exists) is written when given.
+        Without it, an ``audience`` given here is taken as a stated one (``explicit``),
+        and a restatement without one leaves the source as it is. The new text loses its
+        content verdict either way (074's trigger)."""
+        if audience_source is None and audience is not None:
+            audience_source = EXPLICIT_SOURCE
         vlit = _vector_literal(embedding)
         where = "id = %s"
         params: list[Any] = [
@@ -170,10 +213,17 @@ class NoteStore(DatabaseConnection):
             where += " AND audience = %s AND superseded_by IS NULL"
             params.append(if_audience)
         with self._conn() as conn:
+            stated = (
+                f", audience_source = '{DERIVED_SOURCE}'"
+                if audience_source == DERIVED_SOURCE
+                else f", audience_source = '{EXPLICIT_SOURCE}'"
+            )
+            if audience_source is None or not NOTE_LABEL_PROBE.ready(conn, self._url):
+                stated = ""
             cur = conn.execute(
-                "UPDATE notes "  # nosec B608 — _EMBED_DIMS is a validated int; `where` is a literal with bound params
+                "UPDATE notes "  # nosec B608 — _EMBED_DIMS is a validated int; `stated` and `where` are literals with bound params
                 f"SET hook = %s, body = %s, embedding = %s::halfvec({_EMBED_DIMS}), "
-                "embed_model = %s, audience = COALESCE(%s, audience), updated_at = now() "
+                f"embed_model = %s, audience = COALESCE(%s, audience){stated}, updated_at = now() "
                 f"WHERE {where}",
                 params,
             )
@@ -219,9 +269,9 @@ class NoteStore(DatabaseConnection):
             return []
         clauses = ["id = ANY(%s)"]
         params: list[Any] = [ids]
-        if audience is not None:
-            clauses.append("audience = %s")
-            params.append(audience)
+        tier_sql, tier_args = note_scope_sql(audience)
+        clauses += tier_sql
+        params += tier_args
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT id, hook, body, type, project, audience, updated_at FROM notes "  # nosec B608 — clause list is literal, values are bound
@@ -243,7 +293,7 @@ class NoteStore(DatabaseConnection):
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT unnest(allowed_projects) AS project FROM surfaces "
-                "WHERE trust = 'restricted' AND status = 'approved'"
+                "WHERE trust <> 'full' AND status = 'approved'"
             ).fetchall()
         return [cast(str, r["project"]) for r in rows if r["project"]]
 
@@ -257,7 +307,7 @@ class NoteStore(DatabaseConnection):
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT allowed_projects FROM surfaces "
-                "WHERE trust = 'restricted' AND status = 'approved'"
+                "WHERE trust <> 'full' AND status = 'approved'"
             ).fetchall()
         return [[cast(str, p) for p in (r["allowed_projects"] or []) if p] for r in rows]
 
@@ -453,9 +503,9 @@ def select_board_notes(
         "(type IN ('user','feedback','reference') OR project = %s)",
     ]
     params: list[Any] = [owner_id, project]
-    if audience is not None:
-        clauses.append("audience = %s")
-        params.append(audience)
+    tier_sql, tier_args = note_scope_sql(audience)
+    clauses += tier_sql
+    params += tier_args
     if exclude_project_notes:
         clauses.append("NOT (type = 'project' AND lower(project) = ANY(%s))")
         params.append(exclude_project_notes)

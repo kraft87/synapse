@@ -78,11 +78,11 @@ def test_put_grants_trust_and_the_lookup_sees_it(clean, db_url):
         )
         assert r.status_code == 200
         body = r.json()["surface"]
-        assert body["surface_id"] == _SID and body["trust"] == "restricted"
+        assert body["surface_id"] == _SID and body["trust"] == "work-safe"
         assert body["allowed_projects"] == ["alpha", "beta"]
 
     st = lookup_surface(db_url, _SID)
-    assert st.known and st.trust == "restricted"
+    assert st.known and st.trust == "work-safe"
     assert st.project_filter == ["alpha", "beta"]
 
 
@@ -101,16 +101,16 @@ def test_put_replaces_rather_than_patches(clean, db_url):
         )
         assert r.status_code == 200
     st = lookup_surface(db_url, _SID)
-    assert st.trust == "restricted" and st.project_filter == ["beta"]  # alpha is GONE
+    assert st.trust == "work-safe" and st.project_filter == ["beta"]  # alpha is GONE
 
 
-def test_omitted_trust_defaults_to_restricted(clean, db_url):
+def test_omitted_trust_defaults_to_work_safe(clean, db_url):
     """The schema default, the no-row default and the route default must agree.
     Promotion to full is always an explicit act."""
     with _client(db_url) as client:
         r = client.put(f"/surfaces/{_SID}", json={"allowed_projects": ["alpha"]}, headers=_H)
         assert r.status_code == 200
-        assert r.json()["surface"]["trust"] == "restricted"
+        assert r.json()["surface"]["trust"] == "work-safe"
 
 
 def test_invalid_trust_is_rejected(clean, db_url):

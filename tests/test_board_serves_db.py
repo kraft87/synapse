@@ -198,7 +198,7 @@ def test_an_unknown_caller_is_recorded_without_a_surface(conn, db_url):
     with _client(db_url) as client:
         client.get("/context", headers=_AUTH)
     (row,) = _rows(conn)
-    assert row["trust"] == UNKNOWN_SURFACE.trust and row["surface_id"] is None
+    assert row["trust"] == UNKNOWN_SURFACE.reported and row["surface_id"] is None
 
 
 def test_without_the_table_nothing_is_recorded_and_nothing_fails(conn, db_url, monkeypatch):

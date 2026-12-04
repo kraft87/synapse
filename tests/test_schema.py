@@ -320,14 +320,14 @@ def test_notes_audience_defaults_personal_and_is_constrained(conn):
     conn.execute("DELETE FROM notes WHERE owner_id = 't'")
 
 
-def test_surfaces_defaults_to_restricted_with_an_empty_allowlist(conn):
+def test_surfaces_defaults_to_work_safe_with_an_empty_allowlist(conn):
     """Promotion to 'full' must always be an explicit act — an INSERT that omits the
     column cannot grant trust by accident."""
     conn.execute("INSERT INTO surfaces (surface_id) VALUES ('schema-test-host')")
     row = conn.execute(
         "SELECT trust, allowed_projects FROM surfaces WHERE surface_id = 'schema-test-host'"
     ).fetchone()
-    assert row[0] == "restricted" and list(row[1]) == []
+    assert row[0] == "work-safe" and list(row[1]) == []
 
     with pytest.raises(psycopg.errors.CheckViolation):
         conn.execute(

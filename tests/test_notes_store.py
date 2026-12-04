@@ -365,7 +365,16 @@ class _NotesDB:
         return self._next_id
 
     def update_note(
-        self, note_id, *, hook, body, embedding, embed_model, audience=None, if_audience=None
+        self,
+        note_id,
+        *,
+        hook,
+        body,
+        embedding,
+        embed_model,
+        audience=None,
+        if_audience=None,
+        audience_source=None,
     ):
         self.updated.append({"note_id": note_id, "hook": hook, "body": body, "audience": audience})
         return True

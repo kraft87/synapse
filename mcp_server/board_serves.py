@@ -114,7 +114,7 @@ class Serve:
             "project": (self.project or None) and self.project[:_MAX_PROJECT_LEN],
             # Only a server-established identity names a surface; anything else is NULL.
             "surface_id": self.trust.surface_id if self.trust.credential_bound else None,
-            "trust": self.trust.trust,
+            "trust": self.trust.reported,
             "client": (self.client or None) and self.client[:_MAX_CLIENT_LEN],
             "parts": list(self.parts),
             "note_ids": list(self.note_ids),

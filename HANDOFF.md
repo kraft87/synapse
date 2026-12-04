@@ -11,6 +11,108 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-03 — trust: two levels, a label on every item, one serving rule behind a switch
+
+**What changed**
+
+- **Two trust levels, `full` and `work-safe`.** Schema 073 renames `restricted`. It is the
+  same level; the server reads the old spelling for one release (stored rows, the `trust`
+  field released clients send, OAuth claims), and replies still say `restricted` until
+  the switch below is on. No client change.
+- **Every episode, timeline event and preference gets an audience label** (schema 072),
+  as notes, web research and KG facts already have. The poller labels every episode from
+  its whole text, newest first; a timeline event takes its source episode's label; the
+  rest and the preferences are labelled from their own text. Job search, interviews,
+  recruiters, offers, salary and career moves are `personal`. A rewritten text loses its
+  label and is judged again.
+- **`SYNAPSE_SERVE_LABELLED`, off by default.** Off: a work-safe credential is served
+  exactly as a restricted one was. On: one rule for every kind of item, served iff
+  labelled `work-safe` AND its project is in the credential's scope, own uploads
+  excepted, nothing unlabelled. Scope is `allowed_projects`, or `*` for every project.
+- **`synapse-admin labels`** prints coverage per kind (work-safe, personal, pending);
+  `--run --workers N` works through the backlog. Poller knobs:
+  `SYNAPSE_EPISODE_AUDIENCE_BATCH` / `_CALLS` / `_WORKERS`.
+- With the switch on, a note's label no longer follows credential scopes (rule 3 of the
+  audience precedence is off), so widening one scope cannot relabel later notes.
+- **Notes are labelled from their text** (schema 074). `notes.content_audience` holds the
+  classifier's verdict on hook and body; `notes.audience_source` says whether the stored
+  audience was passed to `remember` (`explicit`) or derived. With the switch on, a
+  stated audience decides and otherwise the verdict does; no verdict is no serve.
+  `notes.audience` is not rewritten, so with the switch off nothing changes. Rows older
+  than 074 are treated as derived, because nothing recorded which ones were stated.
+- With the switch on, a work-safe credential's `remember` is reconciled only against
+  notes it could be served, and a mint or enroll without stated projects gets an empty
+  scope (off: it inherits, as before).
+- Only a full-trust caller can state that a note is `work-safe`. From a work-safe
+  credential the value is not a statement, and the note waits for the classifier.
+- **The labeller cannot be stalled by one text.** A turn, note, timeline event or
+  preference that breaks every call
+  gets a strike per cycle, is tried alone after three, and is written `personal` only
+  when a probe call before and after it succeeds. An outage labels nothing.
+- Every window of a turn starts with the request the turn answers. A label from an older
+  prompt version is pending again (and stays served as it is until relabelled).
+- Schema 072 no longer creates an index on the label column, runs each VALIDATE as its
+  own statement, and sets a `lock_timeout` of 5 seconds. If it stops on the timeout, run
+  it again.
+
+**What to do**
+
+1. Let the image deploy. Nothing is served differently: the switch is off.
+2. Apply `schema/072_audience_labels.sql`, `schema/073_work_safe_trust.sql` and
+   `schema/074_note_content_label.sql` (`scripts/apply_schema.sh`). Image first, then the
+   files. All three are optional for boot.
+3. Run `synapse-admin labels --run --workers 8` in the poller's container. The poller's
+   own defaults would need more than a week for the existing store. Scaled from a
+   measured sample of 201 real turns (Haiku 4.5, 10 windows per call): 470,000 windows,
+   50,000 calls, about 200 million input tokens and 5 million output tokens, about 16
+   seconds per call, so about 27 hours with 8 workers. The
+   model is `SYNAPSE_EPISODE_AUDIENCE_MODEL`, else `SYNAPSE_LLM_MODEL`, else Haiku 4.5.
+   The run can be stopped and started again.
+4. Run `VACUUM (ANALYZE) episodes` when it is done. Each label write added one entry to
+   every index of `episodes`.
+5. If a note's audience was reviewed by hand and must not follow the classifier, state it
+   again: `remember(..., audience=...)`.
+6. When `synapse-admin labels` shows nothing pending, set `SYNAPSE_SERVE_LABELLED=1` on
+   the MCP server and in the environment where `synapse-admin mint` runs.
+7. Only then mint a work-safe credential for a harness that sends what it reads outside
+   your control, with its projects stated (`synapse-admin mint <label> --projects <p>`).
+
+**What was proven**
+
+- With the switch off, every scope predicate is the pre-change SQL text, the filter values
+  have their old types, and wiping or flipping every new label changes nothing a work-safe
+  credential is served on any read path (tests).
+- With the switch on, a credential scoped to one project is served no item that is
+  labelled personal or not labelled, on recall, full turns, fetch, session fetch, board
+  counts, timeline, preferences, notes and facts; `*` serves by label alone.
+- With the switch on, a note is served by its stated audience or else by the verdict on
+  its text, and a work-safe write is matched against no note outside that set. With the
+  switch off the note statements name no 074 column.
+- No recall or fetch path reads `chunks` or `session_summaries`; the two generic search
+  legs are only called for `episodes` and now refuse any other table under the rule.
+- Local scratch Postgres only. Nothing was applied to or read from production.
+
+**Still open**
+
+- With the switch on, a note is not served to any work-safe credential between a write
+  (or an edit) and the poller's next labelling cycle, the writer included.
+- The cost and duration of labelling the existing store are scaled from 201 turns of
+  three projects; tokens are counted from characters (4 per token), because the CLI
+  client reports none. Other projects can have longer or shorter turns.
+- The classifier is not the same on every run. On the sample, 34 to 37 of 201 turns were
+  `personal` in three runs at 40 windows per call. A known private clause deep in a
+  technical turn was missed in 3 of 5 runs at 40 windows per call and in 0 of 8 at 10,
+  so 10 is the default. Eight runs is not proof that it is never missed.
+- One kind of miss stays on Haiku 4.5: a technical turn with one phrase that ties it to
+  a job interview was `work-safe` in 2 of 4 runs when its windows shared a call with
+  other turns, and `personal` in 3 of 3 runs on `claude-sonnet-5-5`
+  (`SYNAPSE_EPISODE_AUDIENCE_MODEL`). The stronger model was tried on 24 turns only; its
+  cost for the whole store is not measured.
+- A label write is not a HOT update on a full table page, with or without an index on
+  the label (measured on a scratch database). The cost is index growth during the
+  backfill, which the VACUUM in step 4 makes reusable.
+- The old serving path and the `restricted` spelling are removed in a later release.
+
 ## 2026-11-16 — hermes: a turn that grows is uploaded once (plugin 0.24.23)
 
 **What changed**

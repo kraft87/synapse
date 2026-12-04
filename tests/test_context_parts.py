@@ -62,7 +62,7 @@ class _Built:
         # The three id lists are the server's own (popped before the reply).
         return {
             "status": "ok",
-            "trust": trust.trust,
+            "trust": trust.reported,
             "text": _BOARD,
             "note_ids": [2, 1],
             "shown_note_ids": [1, 2],

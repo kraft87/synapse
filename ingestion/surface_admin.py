@@ -5,11 +5,12 @@ Installed as the ``synapse-admin`` console script, so it is on PATH inside the i
 
     docker compose exec mcp-server synapse-admin bootstrap "<label>"
     docker compose exec mcp-server synapse-admin list
-    docker compose exec mcp-server synapse-admin mint <label> [--full] [--projects a,b]
+    docker compose exec mcp-server synapse-admin mint <label> [--full] [--projects a,b | --projects '*']
     docker compose exec mcp-server synapse-admin revoke <surface_id>
     docker compose exec mcp-server synapse-admin owner list
     docker compose exec mcp-server synapse-admin owner set <entity-uuid> [--apply]
     docker compose exec mcp-server synapse-admin owner clear <entity-uuid> [--apply]
+    docker compose exec poller synapse-admin labels [--run] [--workers N] [--batch N] [--rounds N]
 
 It lives in the package (not ``scripts/``) precisely so it ships in the runtime image:
 the Dockerfile copies ingestion/, mcp_server/, dream/ and schema/, and nothing else.
@@ -40,10 +41,18 @@ access on the database host (or ``docker compose exec``, which is the same autho
 That is a strictly higher bar than holding a bearer, and it is the right shape for a
 recovery tool — hard to reach casually, always available to whoever owns the box.
 
+**Labels** prints how much of the store carries an audience label, by kind (work-safe,
+personal, pending). The label rule (``SYNAPSE_SERVE_LABELLED``) serves a work-safe
+credential nothing that is still pending, so this is the number to read before turning it
+on. ``--run`` works through the backlog with the poller's own labelling stages
+(:mod:`ingestion.audience_labels`); it needs the LLM provider settings the poller has, so
+run it in the poller's container. It can be stopped and started again at any point.
+
 DSN from ``--db-url``, else ``SYNAPSE_DB_URL`` (already set in every container's env).
-``mint`` defaults to restricted, inheriting the project scope other approved restricted
+``mint`` defaults to work-safe, inheriting the project scope other approved work-safe
 devices already have; a recovery tool that over-grants by omission is worse than no
-tool. ``bootstrap`` is the one exception and says so.
+tool. ``--projects '*'`` is every project (it counts only under the label rule).
+``bootstrap`` is the one exception and says so.
 """
 
 from __future__ import annotations
@@ -58,18 +67,53 @@ from psycopg.rows import dict_row
 
 from ingestion import kg_owner
 from ingestion.surfaces import (
+    WORK_SAFE_TRUST,
     list_surfaces,
     mint_surface,
     revoke_surface,
+    serve_labelled,
 )
 
 
 def _grant(args: argparse.Namespace) -> tuple[str, list[str] | None]:
-    """(trust, projects). ``None`` projects means "unstated", which lets a restricted
-    surface inherit the scope other restricted surfaces already have — the usual intent
-    for a second work machine, and never wider than what already exists."""
+    """(trust, projects). ``None`` projects means "unstated", which lets a work-safe
+    surface inherit the scope other work-safe surfaces already have — the usual intent
+    for a second work machine, and never wider than what already exists. Under the label
+    rule (``SYNAPSE_SERVE_LABELLED`` in this process) nothing is inherited: unstated is
+    an empty scope."""
     projects = [p.strip() for p in (args.projects or "").split(",") if p.strip()]
-    return ("full" if args.full else "restricted"), (projects or None)
+    return ("full" if args.full else WORK_SAFE_TRUST), (projects or None)
+
+
+def _labels(args: argparse.Namespace) -> int:
+    """``labels``: the coverage readout, after an optional backfill run. Exit 0 when
+    nothing is pending, 1 while something is, 2 when a kind cannot be counted."""
+    from ingestion import audience_labels
+
+    def _connect() -> Any:
+        return psycopg.connect(args.db_url)
+
+    if args.run:
+        from ingestion.llm_client import create_llm_client
+
+        dry = audience_labels.run(
+            _connect,
+            create_llm_client,
+            workers=args.workers,
+            batch=args.batch,
+            max_rounds=args.rounds,
+            key=args.db_url,
+        )
+        print("backlog done" if dry else "stopped before the backlog was done")
+    with psycopg.connect(args.db_url, autocommit=True) as conn:
+        rows = audience_labels.coverage(conn)
+    for r in rows:
+        print(r.line())
+    state = "on" if serve_labelled() else "off"
+    print(f"label rule (SYNAPSE_SERVE_LABELLED) in this process: {state}")
+    if any(r.missing for r in rows):
+        return 2
+    return 0 if audience_labels.complete(rows) else 1
 
 
 def _print_token(out: dict[str, Any], *, bootstrap: bool = False) -> None:
@@ -132,7 +176,15 @@ def main(argv: list[str] | None = None) -> int:
     ap_mint = sub.add_parser("mint")
     ap_mint.add_argument("label")
     ap_mint.add_argument("--full", action="store_true")
-    ap_mint.add_argument("--projects", default="")
+    ap_mint.add_argument(
+        "--projects", default="", help="comma-separated project scope, or '*' for every project"
+    )
+
+    ap_labels = sub.add_parser("labels", help="audience label coverage, and the backfill")
+    ap_labels.add_argument("--run", action="store_true", help="label the backlog first")
+    ap_labels.add_argument("--workers", type=int, default=4, help="episode calls at a time")
+    ap_labels.add_argument("--batch", type=int, default=None, help="lines per classifier call")
+    ap_labels.add_argument("--rounds", type=int, default=None, help="stop after N rounds")
 
     ap_boot = sub.add_parser("bootstrap")
     ap_boot.add_argument("label")
@@ -176,13 +228,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "bootstrap":
         # The deliberate exception to "default narrow": bootstrap exists to make a fresh
-        # install usable (and to end a lockout), and a restricted token cannot reach the
-        # admin routes, so a restricted bootstrap would leave you exactly as stuck.
+        # install usable (and to end a lockout), and a work-safe token cannot reach the
+        # admin routes, so a work-safe bootstrap would leave you exactly as stuck.
         _print_token(mint_surface(args.db_url, args.label, "full", []), bootstrap=True)
         return 0
 
     if args.cmd == "owner":
         return _owner(args)
+
+    if args.cmd == "labels":
+        return _labels(args)
 
     if args.cmd == "revoke":
         n = revoke_surface(args.db_url, args.surface_id)

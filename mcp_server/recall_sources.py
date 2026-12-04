@@ -312,7 +312,7 @@ class RecallSourcesMixin:
         try:
             with self._pg() as conn:
                 scope_sql = (
-                    f" AND {self._scope_predicates(conn, ('a', 'o'))}"
+                    f" AND {self._scope_predicates(conn, ('a', 'o'), allowed_projects)}"
                     if allowed_projects is not None
                     else ""
                 )
@@ -420,7 +420,7 @@ class RecallSourcesMixin:
         try:
             with self._pg() as conn:
                 scope_sql = (
-                    f"AND {self._scope_predicates(conn, ('p', 'n'))} "
+                    f"AND {self._scope_predicates(conn, ('p', 'n'), allowed_projects)} "
                     if allowed_projects is not None
                     else ""
                 )
@@ -501,7 +501,7 @@ class RecallSourcesMixin:
         try:
             with self._pg() as conn:
                 scope_sql = (
-                    f"  AND {self._scope_predicates(conn, ('p', 'n'))} "
+                    f"  AND {self._scope_predicates(conn, ('p', 'n'), allowed_projects)} "
                     if allowed_projects is not None
                     else ""
                 )
