@@ -1,0 +1,36 @@
+{
+  "name": "synapse",
+  "version": "0.1.0",
+  "description": "Synapse persistent memory for Kimi Code: recall tools, a recall reminder with the session board, and turn upload.",
+  "homepage": "https://github.com/kraft87/synapse",
+  "license": "MIT",
+  "interface": {
+    "displayName": "Synapse",
+    "shortDescription": "Cross-session memory, served as this device's credential allows"
+  },
+  "systemPromptPath": "./SYSTEM.md",
+  "mcpServers": {
+    "synapse": {
+      "url": "http://localhost:8765/mcp",
+      "bearerTokenEnvVar": "SYNAPSE_KIMI_TOKEN",
+      "enabledTools": ["recall", "fetch", "recall_full_turns"]
+    }
+  },
+  "hooks": [
+    {
+      "event": "UserPromptSubmit",
+      "command": "python3 ./hooks/user_prompt_submit.py",
+      "timeout": 12
+    },
+    {
+      "event": "Stop",
+      "command": "python3 ./hooks/stop.py",
+      "timeout": 10
+    },
+    {
+      "event": "PostCompact",
+      "command": "python3 ./hooks/post_compact.py",
+      "timeout": 5
+    }
+  ]
+}
