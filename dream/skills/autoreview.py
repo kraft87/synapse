@@ -63,6 +63,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
 from . import claude_cli, config
+from . import session_evidence as SE
 from . import skill_doc as D
 from . import skill_ledger as L
 from . import skill_measure as SM
@@ -141,6 +142,22 @@ def evidence_items(evidence, cap: int = EVIDENCE_CAP) -> list[str]:
         if line not in lines:
             lines.append(line)
     return lines[-cap:] or ["- (no detail recorded)"]
+
+
+def evidence_text(row: dict, *, reverse: bool = False) -> str:
+    """The evidence as the reviewer and the verifier read it: one line per sighting, then,
+    for a new skill, what its sessions show (row["session_excerpts"], the same block the
+    drafter wrote from). Without that block a gap-scan sighting is a bare "gap_scan" line
+    and no draft can be traced to it."""
+    items = evidence_items(row.get("evidence"))
+    text = "\n".join(reversed(items) if reverse else items)
+    excerpts = str(row.get("session_excerpts") or "").strip()
+    if excerpts:
+        text += (
+            "\n\nWHAT THE SESSIONS SHOW (verbatim: the user's requests and the calls the "
+            "agent ran):\n" + excerpts
+        )
+    return text
 
 
 def catalog_hash(catalog: list[tuple[str, str]]) -> str:
@@ -255,15 +272,14 @@ def reviewer_prompt(row: dict, registry_body: str | None, catalog) -> str:
         id=row["id"],
         what=what(row),
         summary=" ".join(str(row.get("summary") or "(none)").split())[:600],
-        evidence="\n".join(evidence_items(row.get("evidence"))),
+        evidence=evidence_text(row),
         change=change_block(row, registry_body),
     )
 
 
 def verifier_prompt(row: dict, registry_body: str | None, catalog, *, reverse: bool) -> str:
-    items = evidence_items(row.get("evidence"))
     return VERIFIER_PROMPT.format(
-        evidence="\n".join(reversed(items) if reverse else items),
+        evidence=evidence_text(row, reverse=reverse),
         catalog=catalog_text(catalog, target_skill(row) if row["kind"] == "retune" else None),
         change=change_block(row, registry_body),
         negative_list=NEGATIVE_LIST,
@@ -862,6 +878,9 @@ def review_pass(c, mode: str, night=None, cap: int = REVIEW_CAP) -> dict:
         if j is None:
             if out["judged"] + acted >= cap:
                 continue
+            if row["kind"] == "derive":
+                # the session material the draft was written from, so it can be traced
+                row = {**row, "session_excerpts": SE.derive_excerpts(c, row)}
             j = judge(row, plan["registry_body"], catalog)
             out["judged"] += 1
         rev_verdict = (j["reviewer"] or {}).get("verdict")

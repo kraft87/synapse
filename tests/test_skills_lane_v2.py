@@ -248,6 +248,50 @@ def test_recently_retired_derive_reopens(lane, retired_days_ago, reopens):
         assert r2["status"] == "observe" and _row(lane, r1["id"])[0] == "observe"
 
 
+def _unit_vec(hot: int) -> list[float]:
+    """A 2048-dim embedding pointing along one axis (cosine 1 with itself, 0 with another)."""
+    v = [0.0] * 2048
+    v[hot] = 1.0
+    return v
+
+
+def test_the_same_summary_in_other_words_joins_its_row(lane, monkeypatch):
+    # the judge words one procedure differently every night: no shared session, signatures
+    # that share nothing, but the summaries embed alike (the three adb rows of 2026-12)
+    vecs = {"adb tv triage": _unit_vec(3), "debug the tv over adb": _unit_vec(3)}
+    monkeypatch.setattr(
+        L, "embed", lambda texts, kind="document": [vecs.get(texts[0], _unit_vec(9))]
+    )
+    kw = {"do_embed": True}
+    r1 = _mc(lane, "derive", "v2t-adb-a", [_gap("v2t-sess-a", "2026-11-02", "2026-11-02")],
+             signature="adb connect dumpsys", summary="adb tv triage", **kw)  # fmt: skip
+    r2 = _mc(lane, "derive", "v2t-adb-b", [_gap("v2t-sess-b", "2026-12-08", "2026-12-08")],
+             signature="logcat pidof install", summary="debug the tv over adb", **kw)  # fmt: skip
+    assert r2["id"] == r1["id"] and r2["merged"] is True
+    assert r2["status"] == "proposed"  # two sessions on two days: the recurrence gate
+    other = _mc(lane, "derive", "v2t-other", [_gap("v2t-sess-c", "2026-12-09", "2026-12-09")],
+                signature="zfs snapshot rollback", summary="restore a nas share", **kw)  # fmt: skip
+    assert other["id"] != r1["id"]
+
+
+def test_a_reopened_derive_drops_its_old_draft(lane):
+    # the draft was written from the evidence the row was rejected on; the draft pass only
+    # drafts a row with no body, so a kept body would be judged again unchanged
+    r1 = _mc(lane, "derive", "v2t-proc", [_gap("v2t-sess-a", "2026-07-17")], signature=_SIG)
+    lane.execute(
+        "UPDATE skills_lane.skill_gap_candidates SET status='rejected', "
+        "reject_reason='auto:review', rejected_until = now() - interval '1 day', "
+        "proposal_body='old draft', base_body_hash='x' WHERE id=%s",
+        (r1["id"],),
+    )
+    r2 = _mc(lane, "derive", "v2t-proc", [_gap("v2t-sess-b", "2026-09-01")], signature=_SIG)
+    assert r2["id"] == r1["id"]
+    assert lane.execute(
+        "SELECT proposal_body, base_body_hash FROM skills_lane.skill_gap_candidates WHERE id=%s",
+        (r1["id"],),
+    ).fetchone() == (None, None)
+
+
 def test_an_open_row_wins_a_tie_with_a_cooling_rejected_one(lane):
     # the duplicate pair the audit found (#2 rejected, #129 open): a new sighting that
     # matches both equally joins the open row instead of vanishing into the cooldown

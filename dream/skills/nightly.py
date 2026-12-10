@@ -7,7 +7,7 @@ skill_registry table (the client's skills_sync owns the disk<->registry publish)
   1. consolidate    — embed any active skills missing a description embedding; overlap ->
                       consolidate candidates (no disk access, no auto-merge)
   2. sync_usage     — episode [tool:Skill] markers -> skill_usage (+ dismissal); rollup into registry
-  3. DERIVE         — gap scan -> cluster -> ledger (judge evidence); draft SKILL.md for proposed
+  3. DERIVE         — gap scan -> cluster -> ledger (judge evidence)
   4. RETUNE         — under-trigger judge -> ledger retune/widen (judge evidence), each
                       session judged only against the skills served to it
   5. grounded       — dismissals -> retune/narrow; explicit "make a skill" -> derive grounded
@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 from dataclasses import dataclass
 
 from psycopg.rows import class_row, dict_row
@@ -49,7 +48,6 @@ from . import (
 )
 from . import skill_db_source as DB
 from . import skill_derive as SD
-from . import skill_doc as D
 from . import skill_ledger as L
 
 SM = SD.skill_measure
@@ -202,8 +200,7 @@ def run_derive(conn, substantive, catalog, seen_ids):
         )
         seen_ids.add(res["id"])
         if res["status"] == "proposed":
-            _draft_if_needed(conn, res["id"], c)
-            n_proposed += 1
+            n_proposed += 1  # drafted by the draft pass, from the sessions' own commands
     return {"gaps": len(gaps), "clusters": len(clusters), "proposed": n_proposed}
 
 
@@ -329,27 +326,6 @@ def capture_grounded(conn, last_scan_at, seen_ids):
 
 def _tools_from_bash(bash_heads):
     return sorted({h.split()[0] for h in bash_heads if h and h.split()})[:8]
-
-
-def _draft_if_needed(conn, cid, cluster):
-    cur = conn.cursor()
-    cur.execute("SELECT proposal_body FROM skills_lane.skill_gap_candidates WHERE id=%s", (cid,))
-    if (cur.fetchone() or [None])[0]:
-        return
-    name = re.sub(r"[^a-z0-9-]", "", cluster.get("procedure", "unnamed").lower()) or "unnamed"
-    body = SD.draft_skill(cluster)
-    if D.new_skill_problem(body):
-        return  # unusable draft (no frontmatter name/description): the draft pass retries
-    d = PROPOSALS_DIR / f"cand{cid}-{name}"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "SKILL.md").write_text(body)
-    # Store the draft body in the row too (not just the path): the review path runs over HTTP
-    # via mcp-server, which can't read this container's disk. The body makes it self-describing.
-    cur.execute(
-        "UPDATE skills_lane.skill_gap_candidates SET proposal_path=%s, proposal_body=%s WHERE id=%s",
-        (str(d / "SKILL.md"), body, cid),
-    )
-    conn.commit()
 
 
 # ------------------------------------------------------------- 7. counts + scopes
