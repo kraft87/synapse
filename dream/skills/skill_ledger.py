@@ -302,6 +302,7 @@ class _RetuneMatchRow:
     id: int
     evidence: list[dict[str, Any]]
     cooling: bool
+    soft: bool = False  # rejected by the autopilot's reviewer, not by a person
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,11 +314,21 @@ class _DeriveMatchRow:
     signature_key: str | None
     cooling: bool
     cos: float | None = None  # summary-embedding cosine to the new sighting, when both exist
+    soft: bool = False  # rejected by the autopilot's reviewer, not by a person
+
+
+#: The autopilot's reviewer reject (autoreview): a 30-day snooze, not a person's no. The
+#: snooze holds, but a sighting in a session the reviewer never saw is kept on the row, so
+#: the recurrence it shows is there when the row reopens (it used to be dropped, and the
+#: row came back with only the sessions it was rejected on). A person's reject, and the
+#: queue's rule-based auto-rejects, take no evidence while they cool.
+SOFT_REJECT = "auto:review"
 
 
 def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions, summary_vec=None):
-    """Return (id, evidence, cooling) of the matching candidate, or None. `cooling` is True
-    when the row is rejected inside its 30d suppression window (rejected_until).
+    """Return (id, evidence, cooling, soft) of the matching candidate, or None. `cooling` is
+    True when the row is rejected inside its 30d suppression window (rejected_until), `soft`
+    when that reject is the autopilot reviewer's (SOFT_REJECT).
     `summary_vec` is the new sighting's summary embedding (a pgvector literal), for the
     derive cosine leg."""
     if kind in ("retune", "consolidate"):
@@ -329,14 +340,15 @@ def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions,
             cur.connection.cursor(row_factory=class_row(_RetuneMatchRow))
             .execute(
                 "SELECT id, evidence, "
-                "(status='rejected' AND COALESCE(rejected_until > now(), false)) AS cooling "
+                "(status='rejected' AND COALESCE(rejected_until > now(), false)) AS cooling, "
+                "COALESCE(reject_reason = %s, false) AS soft "
                 "FROM skills_lane.skill_gap_candidates "
                 "WHERE kind=%s AND name=%s AND COALESCE(direction,'-')=COALESCE(%s,'-') LIMIT 1",
-                (kind, name, direction),
+                (SOFT_REJECT, kind, name, direction),
             )
             .fetchone()
         )
-        return (r.id, r.evidence, r.cooling) if r else None
+        return (r.id, r.evidence, r.cooling, r.soft) if r else None
     # derive: semantic identity over open rows, rejected ones (a revival inherits the
     # cooldown and the human reject instead of coming back as a fresh row) and ones retired
     # in the last REOPEN_RETIRED_DAYS (a repeat after decay reopens the row it repeats).
@@ -349,12 +361,13 @@ def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions,
         .execute(
             "SELECT id, evidence, signature_key, "
             "(status='rejected' AND COALESCE(rejected_until > now(), false)) AS cooling, "
-            "(1 - (summary_embedding <=> %s::halfvec))::float8 AS cos "
+            "(1 - (summary_embedding <=> %s::halfvec))::float8 AS cos, "
+            "COALESCE(reject_reason = %s, false) AS soft "
             "FROM skills_lane.skill_gap_candidates "
             "WHERE kind='derive' AND (status IN ('observe','proposed','rejected') "
             "  OR (status='retired' AND updated_at > now() - (%s || ' days')::interval)) "
             "ORDER BY (status IN ('observe','proposed')) DESC, id",
-            (summary_vec, str(REOPEN_RETIRED_DAYS)),
+            (summary_vec, SOFT_REJECT, str(REOPEN_RETIRED_DAYS)),
         )
         .fetchall()
     )
@@ -378,7 +391,7 @@ def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions,
             # session overlap (ground truth) ranks above the two text legs
             rank = max(sj, tj * 0.9, cos * 0.9)
             if rank > best_score:
-                best, best_score = (r.id, r.evidence or [], bool(r.cooling)), rank
+                best, best_score = (r.id, r.evidence or [], bool(r.cooling), bool(r.soft)), rank
     return best
 
 
@@ -449,7 +462,9 @@ def merge_candidate(
     Re-sighting a row in a terminal state (retune/consolidate share one unique key per
     (kind, name, direction) regardless of status; a derive matches rejected rows and rows
     retired in the last REOPEN_RETIRED_DAYS):
-      - rejected inside its 30d cooldown: skipped silently, no write;
+      - rejected inside its 30d cooldown: skipped silently, no write. The one exception is
+        the autopilot reviewer's reject (SOFT_REJECT) sighted in a session it never saw:
+        the evidence is kept on the row, which stays rejected until its cooldown ends;
       - rejected past cooldown / retired: evidence merges and the row REOPENS to 'observe';
       - accepted / promoted: evidence merges (the sighting is recorded) but status never
         changes here — the observe->proposed gate below only fires on 'observe'.
@@ -470,12 +485,25 @@ def merge_candidate(
     )
 
     if match:
-        cid, old_ev, cooling = match
+        cid, old_ev, cooling, soft = match
         if cooling:
             # rejected within the 30d suppression window: respect the cooldown — no
-            # evidence merge, no write, and no fresh INSERT against the occupied key.
+            # status change and no fresh INSERT against the occupied key.
+            kept = False
+            if soft and new_sessions - _ev_sessions(old_ev):
+                evidence = _union_evidence(old_ev, evidence_entries)
+                if kind == "derive":
+                    _fill_session_dates(cur, evidence)
+                js, gs, jw, gw = _rollup(evidence)
+                cur.execute(
+                    "UPDATE skills_lane.skill_gap_candidates SET evidence=%s::jsonb, "
+                    "judge_sessions=%s, grounded_sessions=%s, judge_weight=%s, "
+                    "grounded_weight=%s, last_seen=now(), updated_at=now() WHERE id=%s",
+                    (json.dumps(evidence), js, gs, jw, gw, cid),
+                )
+                kept = True
             conn.commit()
-            return {"id": cid, "status": "rejected", "score": None, "merged": False}
+            return {"id": cid, "status": "rejected", "score": None, "merged": kept}
         evidence = _union_evidence(old_ev, evidence_entries)
         merged = True
     else:

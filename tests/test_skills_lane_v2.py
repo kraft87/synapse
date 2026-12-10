@@ -195,6 +195,63 @@ def test_rejected_derive_in_cooldown_absorbs_a_resighting(lane):
     assert n == 1  # no fresh row beside the rejected one
 
 
+def _auto_reject(lane, cid):
+    lane.execute(
+        "UPDATE skills_lane.skill_gap_candidates SET status='rejected', "
+        "reject_reason='auto:review', rejected_until=now() + interval '30 days', "
+        "proposal_body='old draft' WHERE id=%s",
+        (cid,),
+    )
+
+
+def test_an_autopilot_reject_keeps_a_new_sessions_sighting_through_its_cooldown(lane):
+    # the snooze holds, but the sighting is not thrown away: when the cooldown ends the row
+    # reopens with every session that showed the procedure (a person's reject takes none,
+    # see the test above)
+    r1 = _mc(lane, "derive", "v2t-proc", [_gap("v2t-sess-a", "2026-07-17", "2026-07-17")],
+             signature=_SIG)  # fmt: skip
+    _auto_reject(lane, r1["id"])
+    r2 = _mc(lane, "derive", "v2t-proc-renamed", [_gap("v2t-sess-b", "2026-09-01", "2026-09-01")],
+             signature=_SIG)  # fmt: skip
+    assert r2 == {"id": r1["id"], "status": "rejected", "score": None, "merged": True}
+    status, reason, cooling, js, ev = lane.execute(
+        "SELECT status, reject_reason, rejected_until > now(), judge_sessions, evidence "
+        "FROM skills_lane.skill_gap_candidates WHERE id=%s",
+        (r1["id"],),
+    ).fetchone()
+    assert (status, reason, cooling, js) == ("rejected", "auto:review", True, 2)
+    assert {e["session_id"] for e in ev} == {"v2t-sess-a", "v2t-sess-b"}
+    # the same session re-scanned on a later night is not new evidence: no write
+    r3 = _mc(lane, "derive", "v2t-proc", [_gap("v2t-sess-b", "2026-09-02")], signature=_SIG)
+    assert r3["merged"] is False
+
+    # past the cooldown the next sighting reopens it with all three sessions, redrafted
+    lane.execute(
+        "UPDATE skills_lane.skill_gap_candidates SET rejected_until = now() - interval '1 day' "
+        "WHERE id=%s",
+        (r1["id"],),
+    )
+    r4 = _mc(lane, "derive", "v2t-proc", [_gap("v2t-sess-c", "2026-10-01", "2026-10-01")],
+             signature=_SIG)  # fmt: skip
+    assert r4["id"] == r1["id"] and r4["status"] == "proposed"
+    body, n = lane.execute(
+        "SELECT proposal_body, judge_sessions FROM skills_lane.skill_gap_candidates WHERE id=%s",
+        (r1["id"],),
+    ).fetchone()
+    assert (body, n) == (None, 3)
+
+
+def test_an_autopilot_rejected_retune_keeps_a_new_sessions_sighting(lane):
+    r1 = _retune(lane, "v2t-sess-t1")
+    _auto_reject(lane, r1["id"])
+    r2 = _retune(lane, "v2t-sess-t2")
+    assert (r2["id"], r2["status"], r2["merged"]) == (r1["id"], "rejected", True)
+    ev = lane.execute(
+        "SELECT evidence FROM skills_lane.skill_gap_candidates WHERE id=%s", (r1["id"],)
+    ).fetchone()[0]
+    assert {e["session_id"] for e in ev} == {"v2t-sess-t1", "v2t-sess-t2"}
+
+
 def test_rejected_derive_past_cooldown_reopens_with_its_reject(lane):
     r1 = _mc(lane, "derive", "v2t-proc", [_gap("v2t-sess-a", "2026-07-17")], signature=_SIG)
     reject = {"session_id": None, "class": "grounded", "signal": "reject"}
@@ -869,26 +926,49 @@ def _halfvec(i, cos=1.0, k=1500):
     return L.vec_literal(v)
 
 
-def test_consolidate_pass_backfills_embeddings_and_nominates_overlaps(seams, monkeypatch):
+def _overlap_registry(seams, monkeypatch, verdicts):
+    """Four skills (a~b at cosine 0.95, a~e at 0.70 in another scope) and a stubbed judge
+    that answers from `verdicts` (pair key -> reply) and records what it was asked."""
+    asked: list[str] = []
+
     def fake_embed(texts, input_type="document"):
         # the backfilled description lands on a basis vector of its own: no overlap with the rest
         return [[1.0 if j == 7 else 0.0 for j in range(2048)] for _ in texts]
 
+    def fake_judge(prompt, *a, **k):
+        names = [ln.split(": ", 1)[1] for ln in prompt.splitlines() if ln.startswith("SKILL ")]
+        key = "+".join(names)
+        asked.append(key)
+        return verdicts.get(key, '{"verdict": "distinct", "reason": "different jobs"}')
+
     monkeypatch.setattr(L, "embed", fake_embed)
-    for name, desc, emb in (
-        ("v2t-cons-a", "does a", _halfvec(0)),
-        ("v2t-cons-b", "does b", _halfvec(0, 0.95)),  # cosine 0.95 to a: a near-duplicate
-        ("v2t-cons-c", "does c", None),  # no embedding yet: backfilled
-        ("v2t-cons-d", None, None),  # no description: not embedded
+    monkeypatch.setattr(NL.SM, "run_judge", fake_judge)
+    seams.execute(
+        "UPDATE skills_lane.skill_scan_cursor SET config = config - 'overlap_judged' WHERE id=1"
+    )
+    for name, desc, emb, scope in (
+        ("v2t-cons-a", "does a", _halfvec(0), "global"),
+        ("v2t-cons-b", "does b", _halfvec(0, 0.95), "global"),  # cosine 0.95 to a
+        ("v2t-cons-c", "does c", None, "global"),  # no embedding yet: backfilled
+        ("v2t-cons-d", None, None, "global"),  # no description: not embedded
+        ("v2t-cons-e", "does e", _halfvec(0, 0.7, k=1600), "project:v2t"),  # another scope
     ):
         seams.execute(
-            "INSERT INTO skills_lane.skill_registry (name, description, description_embedding) "
-            "VALUES (%s, %s, %s::halfvec)",
-            (name, desc, emb),
+            "INSERT INTO skills_lane.skill_registry (name, description, description_embedding, "
+            "scope, body) VALUES (%s, %s, %s::halfvec, %s, %s)",
+            (name, desc, emb, scope, f"---\nname: {name}\n---\n# {name}\nsteps\n"),
         )
+    return asked
+
+
+_MERGE = '{"verdict": "merge", "keep": "v2t-cons-a", "reason": "b is a subset of a"}'
+
+
+def test_consolidate_pass_backfills_embeddings_and_proposes_a_judged_merge(seams, monkeypatch):
+    asked = _overlap_registry(seams, monkeypatch, {"v2t-cons-a+v2t-cons-b": _MERGE})
     seen: set[int] = set()
     out = NL.consolidate_pass(seams, seen)
-    assert out["embedded"] >= 1 and out["overlap_pairs"] >= 1
+    assert out["embedded"] >= 1 and out["overlap_pairs"] >= 1 and out["merges"] == 1
     embedded = dict(
         seams.execute(
             "SELECT name, description_embedding IS NOT NULL FROM skills_lane.skill_registry "
@@ -900,13 +980,63 @@ def test_consolidate_pass_backfills_embeddings_and_nominates_overlaps(seams, mon
         "v2t-cons-b": True,
         "v2t-cons-c": True,
         "v2t-cons-d": False,
+        "v2t-cons-e": True,
     }
-    kind, targets = seams.execute(
-        "SELECT kind, target_skills FROM skills_lane.skill_gap_candidates "
-        "WHERE name = 'v2t-cons-a+v2t-cons-b'"
+    # a pair in two scopes is never read: one skill could not serve both
+    assert "v2t-cons-a+v2t-cons-b" in asked and not any("v2t-cons-e" in k for k in asked)
+    cid, kind, targets, status, summary, rec = seams.execute(
+        "SELECT id, kind, target_skills, status, summary, recommendation "
+        "FROM skills_lane.skill_gap_candidates WHERE name = 'v2t-cons-a+v2t-cons-b'"
     ).fetchone()
-    assert (kind, targets) == ("consolidate", ["v2t-cons-a", "v2t-cons-b"])
-    assert len(seen) == out["overlap_pairs"]
+    assert (kind, targets, status) == ("consolidate", ["v2t-cons-a", "v2t-cons-b"], "proposed")
+    assert "b is a subset of a" in summary and "Keep v2t-cons-a" in summary
+    assert rec["verdict"] == "accept" and rec["source"] == "overlap_judge"
+    assert seen == {cid}
+
+    # judged once per pair of bodies: a second night asks nothing about it
+    asked.clear()
+    again = NL.consolidate_pass(seams, set())
+    assert "v2t-cons-a+v2t-cons-b" not in asked and again["merges"] == 0
+    # ... until one of the two skills changes
+    seams.execute(
+        "UPDATE skills_lane.skill_registry SET body = body || 'x' WHERE name='v2t-cons-b'"
+    )
+    NL.consolidate_pass(seams, set())
+    assert "v2t-cons-a+v2t-cons-b" in asked
+
+
+def test_a_pair_the_judge_calls_distinct_is_not_proposed(seams, monkeypatch):
+    asked = _overlap_registry(seams, monkeypatch, {})
+    out = NL.consolidate_pass(seams, set())
+    assert "v2t-cons-a+v2t-cons-b" in asked and out["merges"] == 0
+    assert (
+        seams.execute(
+            "SELECT count(*) FROM skills_lane.skill_gap_candidates WHERE name LIKE 'v2t-cons-%'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_an_unusable_judge_answer_is_tried_again(seams, monkeypatch):
+    asked = _overlap_registry(seams, monkeypatch, {"v2t-cons-a+v2t-cons-b": "no idea"})
+    NL.consolidate_pass(seams, set())
+    asked.clear()
+    NL.consolidate_pass(seams, set())
+    assert "v2t-cons-a+v2t-cons-b" in asked
+
+
+def test_a_merge_candidate_for_a_retired_skill_is_retired(seams, monkeypatch):
+    _overlap_registry(seams, monkeypatch, {})
+    ev = [{"session_id": None, "class": "judge", "signal": "overlap"}]
+    r = _mc(seams, "consolidate", "v2t-cons-a+v2t-cons-b", ev,
+            target_skills=["v2t-cons-a", "v2t-cons-b"])  # fmt: skip
+    seams.execute("UPDATE skills_lane.skill_registry SET status='retired' WHERE name='v2t-cons-b'")
+    out = NL.consolidate_pass(seams, set())
+    assert out["stale_retired"] >= 1
+    assert seams.execute(
+        "SELECT status, reject_reason FROM skills_lane.skill_gap_candidates WHERE id=%s",
+        (r["id"],),
+    ).fetchone() == ("retired", "target_gone")
 
 
 def test_ledger_counts_split_new_from_merged_and_count_the_proposed(seams):
