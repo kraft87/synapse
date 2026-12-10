@@ -50,6 +50,21 @@ def _connect(dsn: str):
     return psycopg.connect(dsn, connect_timeout=8)
 
 
+# A session view's sample of shell commands. The first 25, cut at 80 characters, showed how a
+# long session began and the shape of each command, not what it was run against: the sample
+# is spread over the whole session and keeps enough of each command to name its target.
+BASH_HEADS = 25
+BASH_HEAD_CHARS = 160
+
+
+def _spread(items: list[str], cap: int) -> list[str]:
+    """`cap` items evenly spaced over the list, in order (all of them when there are fewer)."""
+    if len(items) <= cap:
+        return items
+    step = len(items) / cap
+    return [items[int(i * step)] for i in range(cap)]
+
+
 @dataclass(frozen=True, slots=True)
 class _SessionTurnRow:
     """One episode of the window, as the session views read it."""
@@ -116,7 +131,7 @@ def db_session_views(
             name, detail = m.group(1), m.group(2)
             s["tools"][name] += 1
             if name == "Bash" and detail:
-                s["bash_heads"].append(detail[:80])
+                s["bash_heads"].append(detail[:BASH_HEAD_CHARS])
             elif name == "Skill":
                 sk = _SKILL_IN.search(detail)
                 if sk:
@@ -126,7 +141,7 @@ def db_session_views(
     views = []
     for s in sessions.values():
         s["tools"] = dict(s["tools"])
-        s["bash_heads"] = s["bash_heads"][:25]
+        s["bash_heads"] = _spread(s["bash_heads"], BASH_HEADS)
         s["fired"] = sorted(s["fired"])
         started = s.pop("started")
         # the session's first-episode day: the `date` its evidence carries (the ledger's

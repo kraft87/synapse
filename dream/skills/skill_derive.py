@@ -36,6 +36,7 @@ import time
 from collections import defaultdict
 
 from . import claude_cli, config, skill_db_source, skill_measure
+from .struggle_arc import NEGATIVE_LIST
 
 load_skills = skill_measure.load_skills
 parse_session = skill_measure.parse_session
@@ -52,14 +53,25 @@ PROPOSALS_DIR = config.PROPOSALS_DIR
 # --------------------------------------------------------------------------- scan
 
 _SCAN_PROMPT = """You audit AI-agent skill COVERAGE. Below is one coding-session summary and the full skill catalog.
-A "gap" = a RECURRING, GENERALIZABLE, multi-step PROCEDURE the agent carried out (visible in the
-tools / bash commands / user requests) that NO catalog skill covers and that a skill SHOULD exist for.
+A "gap" = a RECURRING, multi-step PROCEDURE on ONE NAMED SYSTEM that the agent carried out (visible in
+the tools / bash commands / user requests), that NO catalog skill covers, and that a skill SHOULD exist for.
 
 STRICT — false positives are expensive (a bad skill pollutes every future session):
-- It must be a repeatable PROCEDURE with an OBSERVABLE tool/command signature, not a one-off and not pure deliberation/chat.
-- It must NOT be covered by any catalog skill. If a skill NEARLY covers it, that's a retune of that skill, NOT a gap -> skip it.
-- It must generalize beyond this exact task (would plausibly recur on a different day or topic).
+- ONE system, ONE goal. Name the concrete system the procedure works on (a device, a service, a
+  repo, a tool) and what it achieves there. If the honest name is only a shape ("ssh in and edit a
+  config", "troubleshoot a service", "debug a host", "tune a prompt"), it is not a skill: the next
+  task with that shape needs different commands. Skip it.
+- The SAME steps must be worth running again on a later day. Ask: when this comes up next month,
+  would the agent run these commands again, or would it be new work? Skip:
+  - a job that is finished once done (a migration, a one-time setup, an install, a cutover);
+  - debugging one new problem (the next problem needs different steps);
+  - building or changing a feature (that is project work, not a procedure).
+- It must NOT be covered by any catalog skill. If a skill NEARLY covers it, that's a retune of that
+  skill, NOT a gap -> skip it.
+- Two unrelated tasks in one session are two candidates or none, never one merged procedure.
 - Most sessions have NO gap. Return an empty list rather than reaching.
+
+{negative_list}
 
 SKILL CATALOG (name: description):
 {catalog}
@@ -72,10 +84,16 @@ SESSION:
 {user_msgs}
 
 Output ONLY a JSON object, no prose:
-{{"gaps": [{{"procedure": "short-kebab-name", "what": "one sentence describing the procedure",
+{{"gaps": [{{"procedure": "short-kebab-name that names the system",
+"system": "the one device / service / repo / tool it works on",
+"what": "one sentence describing the procedure",
 "trigger_phrasings": ["how a user would ask for it", "another phrasing"],
 "signature": "the tool/command pattern observed (e.g. rg -> Read -> Edit -> Bash pytest)",
-"why_generalizable": "one sentence"}}]}}"""
+"recurs_because": "one sentence: why the same steps will be run again on a later day"}}]}}"""
+
+# How much of a session the scan reads. The old view (12 commands cut at 80 characters) showed
+# the shape of the work and hid what it was done to.
+SCAN_BASH_HEADS = 25
 
 
 def scan_session(s: dict, catalog: str) -> list[dict]:
@@ -83,8 +101,9 @@ def scan_session(s: dict, catalog: str) -> list[dict]:
         catalog=catalog,
         fired=s["fired"] or "(none)",
         tools=dict(sorted(s["tools"].items(), key=lambda x: -x[1])),
-        bash=" | ".join(s["bash_heads"][:12]),
+        bash=" | ".join(s["bash_heads"][:SCAN_BASH_HEADS]),
         user_msgs=_sample(s.get("user_msgs", [])),
+        negative_list=NEGATIVE_LIST,
     )
     try:
         raw = _run_judge(prompt)
@@ -104,17 +123,19 @@ def scan_session(s: dict, catalog: str) -> list[dict]:
 # ------------------------------------------------------------------------ cluster
 
 _CLUSTER_PROMPT = """You are consolidating candidate "skill gaps" mined from many separate agent sessions.
-Different sessions describe the SAME underlying procedure with different words. Merge them.
+Different sessions describe the SAME underlying procedure with different words. Merge those, and only those.
 
 CANDIDATES (each has a source session id):
 {candidates}
 
-Group candidates that describe the same underlying repeatable procedure. For each group output a
-single merged cluster. Drop singletons that look like one-off tasks. Be conservative — a cluster is
-only worth a skill if the procedure is genuinely repeatable.
+Two candidates are the same procedure only when they work on the SAME SYSTEM toward the SAME GOAL, so
+one set of steps serves both. Sharing tools or a shape (both use ssh, both edit a config, both read
+logs) is NOT a reason to merge: keep such candidates apart, each with its own sessions. Never widen a
+name or description to make two candidates fit together. A candidate that matches no other stays a
+cluster of its own with its one session; later nights decide whether it recurs.
 
 Output ONLY JSON, no prose:
-{{"clusters": [{{"procedure": "short-kebab-name", "what": "one-sentence merged description",
+{{"clusters": [{{"procedure": "short-kebab-name that names the system", "what": "one-sentence description",
 "trigger_phrasings": ["merged, deduped phrasings"], "signature": "merged tool/command pattern",
 "sessions": ["session-id", "..."]}}]}}"""
 
@@ -125,7 +146,8 @@ def cluster_gaps(gaps: list[dict]) -> list[dict]:
     lines = []
     for g in gaps:
         lines.append(
-            f"- [{g.get('_session', '?')[:8]}] {g.get('procedure', '?')}: {g.get('what', '')} "
+            f"- [{g.get('_session', '?')[:8]}] {g.get('procedure', '?')} "
+            f"(system: {g.get('system', '?')}): {g.get('what', '')} "
             f"| triggers={g.get('trigger_phrasings', [])} | sig={g.get('signature', '')}"
         )
     raw = _run_judge(_CLUSTER_PROMPT.format(candidates="\n".join(lines)))
