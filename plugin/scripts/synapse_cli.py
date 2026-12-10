@@ -838,6 +838,7 @@ def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="synapse", description="Set up and manage Synapse on this machine."
     )
+    p.add_argument("--version", action="version", version=_version())
     sub = p.add_subparsers(dest="command", required=True)
 
     login = sub.add_parser("login", help="sign in, enroll this machine and wire its harnesses")

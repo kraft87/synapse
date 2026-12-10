@@ -89,7 +89,7 @@ docker compose up -d --build
 
 This builds the image from public bases (no registry auth), starts Postgres, the two pollers,
 the MCP server and the `dream` container, and applies the schema automatically on Postgres's
-first boot. On Windows with Docker Desktop the first build takes 10 to 20 minutes.
+first boot. On Windows with Docker Desktop the first build takes 7 to 20 minutes.
 
 If the default ports are taken, set `MCP_PORT` and/or `POSTGRES_HOST_PORT` in `.env` before
 starting. See [Ports and a second instance](#ports-and-a-second-instance).
@@ -168,7 +168,10 @@ Then it wires every harness it finds, and each needs one step from you:
 
 - **Claude Code**: it installs the plugin (`claude plugin marketplace add kraft87/synapse`,
   `claude plugin install synapse@synapse`) with the server URL. Restart Claude Code or run
-  `/reload-plugins`.
+  `/reload-plugins`. It finds `claude` on `PATH` or in `~/.local/bin`, where Claude Code's
+  own installer puts it. When it finds no `claude` command it enables the plugin in
+  `settings.json` instead and says so: the plugin then installs when an interactive
+  session starts, so restart Claude Code twice.
 - **Codex**: it writes the hooks and the `synapse` MCP server into `~/.codex/config.toml`.
   Start `codex`: after the folder-trust prompt it shows "Hooks need review"; choose "Trust
   all and continue" (dismissed it? run `/hooks` and press `t`). Untrusted hooks are skipped
@@ -229,7 +232,7 @@ curl -fsS localhost:8765/health
 curl -sX POST localhost:8765/ingest -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $SYNAPSE_MACHINE_TOKEN" \
   -d @docs/example-transcript.json
-# 2. Wait one poll cycle (up to ~5 minutes), then ask for it back:
+# 2. Wait one poll cycle (up to ~6 minutes), then ask for it back:
 curl -sX POST localhost:8765/recall -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $SYNAPSE_DEVICE_TOKEN" \
   -d '{"query": "what caching layer did we pick for the demo app search service"}'
@@ -248,7 +251,7 @@ irm http://localhost:8765/health
 
 # 1. Ship a test transcript (>= 4 turns) to the server:
 irm -Method Post http://localhost:8765/ingest -ContentType 'application/json' -Headers @{Authorization = "Bearer $machine"} -InFile docs\example-transcript.json
-# 2. Wait one poll cycle (up to ~5 minutes), then ask for it back:
+# 2. Wait one poll cycle (up to ~6 minutes), then ask for it back:
 irm -Method Post http://localhost:8765/recall -ContentType 'application/json' -Headers @{Authorization = "Bearer $device"} -Body '{"query": "what caching layer did we pick for the demo app search service"}'
 ```
 
@@ -469,6 +472,9 @@ env var says so in its HANDOFF.md entry.
   edited `.env`.** Postgres keeps the password and the embedding width from its first start.
   On a fresh install with nothing to keep, `docker compose down -v` (this deletes the
   database) and then `docker compose up -d --build`.
+- **`docker compose up` prints "A specified logon session does not exist" (Windows).** The
+  command ran over SSH, where Docker Desktop's credential store is not available. Run it
+  from a terminal on the Windows desktop.
 - **The board is empty but the URL is right, and recall returns nothing.** The machine is
   being served restricted: either it never enrolled, or it is presenting the shared machine
   token instead of a device token. Mint one with

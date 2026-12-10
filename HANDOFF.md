@@ -11,6 +11,47 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-10 — install: fixes from a clean-machine quickstart test (plugin 0.24.24)
+
+**What changed**
+
+- **Claude Code off `PATH`.** Claude Code's own installer puts `claude` in `~/.local/bin`
+  and on Windows leaves that directory off `PATH`. `synapse login` then found no CLI and
+  took the `settings.json` route, which needs two restarts. The client now also looks in
+  `~/.local/bin`, so the plugin installs through the CLI.
+- **First boot no longer crashes the pollers once.** The Postgres health check ran over
+  the unix socket and passed against the temporary server the image runs while it applies
+  the schema. The app services started, got "Connection refused" and restarted. The check
+  now goes over TCP, which answers only once the real server is up.
+- **The installer names the right next command.** It ended with "Now run: synapse login";
+  a server set up with `bootstrap` needs `synapse login --token`. It now prints that, and
+  plain `synapse login` for a server with sign-in.
+- `synapse --version` works, the same as `synapse version`.
+- `docs/install.md`: the verify step's wait is up to about 6 minutes, the Windows first
+  build takes 7 to 20 minutes, the Claude Code `settings.json` route is described, and
+  troubleshooting covers `docker compose up` over SSH on Windows.
+
+**What to do on each machine**
+
+- `synapse update`.
+- On a server run from this repo's `compose.yml`: the next `docker compose up -d` recreates
+  the Postgres container once, because its health check changed. The data volume is kept;
+  expect a restart of a few seconds. A server with its own compose file is not affected
+  until that file takes the same change.
+
+**Proven**
+
+- The quickstart ran as written on a fresh Ubuntu 24.04 VM and a reset Windows 11 VM, from
+  an anonymous clone: install, verify step, and a new Claude Code session that recalled an
+  earlier one. A first boot of the bundled Postgres with the new check turned healthy only
+  after TCP answered.
+
+**Open**
+
+- The Claude Code fix and the health check were not re-run on Windows after the change.
+  The health check waits up to about 4 minutes for a first boot (180 s grace, then 5
+  tries); first-boot time on Windows was not measured.
+
 ## 2026-12-03 — trust: two levels, a label on every item, one serving rule behind a switch
 
 **What changed**
