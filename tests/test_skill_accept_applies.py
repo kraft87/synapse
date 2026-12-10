@@ -577,12 +577,24 @@ def test_draft_pending_drafts_bodyless_rows_and_redrafts_stale_ones(acc, db_url,
     ]
     widen = _candidate(acc, direction="widen", body=None, evidence=ev)
     fix = _candidate(acc, direction="fix", body=V1 + "old draft\n", base="0" * 64)  # stale
+    # a new skill is drafted from what its evidence session shows; with no session to read
+    # (acc-gone has no episodes) there is nothing to write from and no draft
+    acc.execute(
+        "INSERT INTO episodes (session_id, sequence, platform, content, human_turn) VALUES "
+        "('acc-s1', 1, 'claude_code', '[tool:Bash] synthetic backup --all', 'run the synthetic backup')"
+    )
     derive = _candidate(acc, kind="derive", name="acc-new", direction=None, target=(), body=None)
+    blind = _candidate(
+        acc, kind="derive", name="acc-blind", direction=None, target=(), body=None,
+        evidence=[{"session_id": "acc-gone", "class": "judge", "signal": "gap_scan"}],
+    )  # fmt: skip
     merge = _candidate(
         acc, kind="consolidate", name="acc-a+acc-b", direction=None, target=("acc-a", "acc-b")
     )
 
     def fake_llm(prompt):
+        if "PROCEDURE TO CAPTURE" in prompt:
+            assert "$ synthetic backup --all" in prompt and "run the synthetic backup" in prompt
         if '{"description"' in prompt:
             return json.dumps({"description": "Back up or snapshot the demo database."})
         if "CURRENT SKILL.md" in prompt:
@@ -606,6 +618,7 @@ def test_draft_pending_drafts_bodyless_rows_and_redrafts_stale_ones(acc, db_url,
     )
     assert row(fix) == (V2, body_hash(V1))
     assert row(derive) == (_NEW, None)
+    assert row(blind) == (None, None) and stats["no_draft"] >= 1
     assert row(merge) == (None, None)
     # drafted and current: a second pass leaves them alone
     monkeypatch.setattr(SD, "_draft_call", lambda prompt: pytest.fail("re-drafted"))

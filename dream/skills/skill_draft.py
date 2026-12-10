@@ -7,7 +7,11 @@ one can't be accepted. This pass runs once per nightly lane, after the detectors
 changed underneath it — and stores proposal_body + base_body_hash (the hash of the registry
 body the draft was made from; accept refuses when the registry has moved on):
 
-  derive                    a full new SKILL.md (skill_derive.draft_skill); no base hash
+  derive                    a full new SKILL.md (skill_derive.draft_skill), written from the
+                            evidence sessions' own requests and commands
+                            (session_evidence.derive_excerpts); no base hash. A row with
+                            neither excerpts nor a quote is not drafted: there is nothing
+                            to write the procedure from.
   retune / widen            the CURRENT registry body with only the frontmatter description
                             rewritten to cover the evidence's missing_phrasing. The splice is
                             verified byte-identical outside the description, else no draft.
@@ -22,6 +26,7 @@ A draft that fails its checks is not stored: the row stays body-less, the review
 
 from __future__ import annotations
 
+from . import session_evidence as SE
 from . import skill_derive as SD
 from . import skill_doc as D
 from .skill_measure import _extract_json, skill_description
@@ -146,10 +151,14 @@ def draft_revision(row: dict, current: str) -> str | None:
     return None if D.revision_problem(current, body) else body
 
 
-def draft_derive(row: dict) -> str | None:
-    """A full new SKILL.md for a derive row from any detector, or None if unusable."""
+def draft_derive(row: dict, excerpts: str = "") -> str | None:
+    """A full new SKILL.md for a derive row from any detector, or None if unusable.
+    `excerpts` is what the evidence sessions show (session_evidence.derive_excerpts). With
+    no excerpts and no quote there is no draft: the model would invent the procedure."""
     ev = [e for e in row.get("evidence") or [] if isinstance(e, dict)]
     quotes = [str(e["quote"]) for e in ev if e.get("quote")][:6]
+    if not excerpts and not quotes:
+        return None
     what = row.get("summary") or row["name"]
     if quotes:
         what += "\nEvidence from the sessions:\n" + "\n".join(f"- {q}" for q in quotes)
@@ -161,15 +170,18 @@ def draft_derive(row: dict) -> str | None:
             "signature": row.get("signature") or "",
             "bash_evidence": [],
             "n_sessions": len({e["session_id"] for e in ev if e.get("session_id")}),
+            "excerpts": excerpts,
         }
     )
     return None if D.new_skill_problem(body) else body
 
 
-def draft(row: dict, registry_body: str | None) -> tuple[str, str | None] | None:
+def draft(
+    row: dict, registry_body: str | None, excerpts: str = ""
+) -> tuple[str, str | None] | None:
     """(proposal_body, base_body_hash) for one candidate row, or None for no draft."""
     if row["kind"] == "derive":
-        body = draft_derive(row)
+        body = draft_derive(row, excerpts)
         return (body, None) if body else None
     if row["kind"] != "retune" or not registry_body:
         return None  # consolidate, or a retune of a skill the registry doesn't carry
@@ -214,7 +226,8 @@ def draft_pending(conn, cap: int = DRAFT_CAP) -> dict:
     stats = {"pending": len(rows), "drafted": 0, "redrafted": 0, "no_draft": 0, "errors": 0}
     for row in rows[:cap]:
         try:
-            out = draft(row, row.get("registry_body"))
+            excerpts = SE.derive_excerpts(conn, row) if row["kind"] == "derive" else ""
+            out = draft(row, row.get("registry_body"), excerpts)
         except Exception as e:
             print(f"  draft failed for cand#{row['id']} ({row['name']}): {e}")
             stats["errors"] += 1

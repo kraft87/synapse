@@ -169,9 +169,18 @@ PROCEDURE TO CAPTURE:
 - real bash commands seen across sessions: {bash}
 - seen in {n} distinct sessions
 
-Rules: steps must be concrete and reflect the observed signature; do not invent capabilities not in
-evidence; the description must read like real user phrasings, not a feature list. Output ONLY the
-SKILL.md file content (frontmatter + body), nothing else."""
+WHAT THE SESSIONS SHOW (verbatim: the user's requests and the calls the agent ran):
+{excerpts}
+
+Rules:
+- Write the procedure from what the sessions show. Every command, flag, path, host and tool name in
+  the skill must appear above. Where the sessions do not show a step, leave the step out; do not
+  fill a gap from general knowledge. A short skill that is all real beats a complete-looking one.
+- Generalize the one-off values: a value that belongs to one day's task (an id, a PR number, a
+  dated file, one app's package name) becomes a <placeholder>. Keep a value that is a fixed part of
+  the user's environment (a host, a service name, a script path).
+- The description must read like real user phrasings, not a feature list.
+Output ONLY the SKILL.md file content (frontmatter + body), nothing else."""
 
 
 def _draft_call(prompt: str) -> str:
@@ -189,6 +198,7 @@ def draft_skill(c: dict) -> str:
             signature=c.get("signature", ""),
             bash=" | ".join(c.get("bash_evidence", [])) or "(none captured)",
             n=c.get("n_sessions", 0),
+            excerpts=c.get("excerpts") or "(none captured)",
         )
     ).strip()
     # strip an OUTER ```fence only if the WHOLE output is wrapped (don't eat inner ```bash blocks)

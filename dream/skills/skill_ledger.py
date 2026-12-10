@@ -5,7 +5,8 @@
 Run under the synapse venv (needs psycopg + the embedding backend):
     ~/services/synapse/.venv/bin/python ~/scripts/skill_ledger.py --selftest
 
-Owns: identity resolution (derive = signature_key + session-id Jaccard, NOT name, over
+Owns: identity resolution (derive = summary-embedding cosine + session-id Jaccard +
+signature_key Jaccard, NOT name, over
 open rows plus rejected ones and ones retired in the last REOPEN_RETIRED_DAYS;
 retune/consolidate = (name,direction)/target), evidence accumulation (dedup by
 (session, signal, class, scan_night), recompute weights from the FULL evidence every
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
@@ -80,6 +82,12 @@ def autopilot_ready(conn) -> bool:
 SESSION_JACCARD = 0.4  # derive identity: evidence-session overlap (ground truth, primary)
 SIGNATURE_JACCARD = 0.6  # derive identity: signature-token overlap (secondary)
 SIGNATURE_VETO_FLOOR = 0.15  # session-overlap match vetoed when both signatures exist below this
+# derive identity: cosine of the two summaries' embeddings. The judge words the same procedure
+# differently every night, so signature tokens rarely agree: the three adb rows of
+# 2026-11/12 (#157, #192, #196) share 0.17-0.32 of their tokens and 0.81-0.85 cosine, and
+# over the 140 derive rows to 2026-12-09 no same-procedure pair reached SIGNATURE_JACCARD
+# while the pairs at or above this cosine were the same procedure re-seen.
+SUMMARY_COS = float(os.environ.get("SKILLS_DERIVE_SUMMARY_COS", "0.80"))
 PROPOSE_SCORE = 1.5  # legacy observe -> proposed gate (3 judge sessions, or 1 grounded + 1 judge)
 PROPOSE_SALIENCE = 4  # derive: propose when detector-rated pain/severity reaches this (1-5)
 # derive recurrence: this many distinct sessions, started on this many distinct days. Scan
@@ -304,11 +312,14 @@ class _DeriveMatchRow:
     evidence: list[dict[str, Any]]
     signature_key: str | None
     cooling: bool
+    cos: float | None = None  # summary-embedding cosine to the new sighting, when both exist
 
 
-def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions):
+def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions, summary_vec=None):
     """Return (id, evidence, cooling) of the matching candidate, or None. `cooling` is True
-    when the row is rejected inside its 30d suppression window (rejected_until)."""
+    when the row is rejected inside its 30d suppression window (rejected_until).
+    `summary_vec` is the new sighting's summary embedding (a pgvector literal), for the
+    derive cosine leg."""
     if kind in ("retune", "consolidate"):
         # Match the skill_gap_named_idx unique key EXACTLY — no status filter. A row in a
         # terminal state (promoted/rejected/retired) still occupies (kind, name, direction);
@@ -337,12 +348,13 @@ def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions)
         cur.connection.cursor(row_factory=class_row(_DeriveMatchRow))
         .execute(
             "SELECT id, evidence, signature_key, "
-            "(status='rejected' AND COALESCE(rejected_until > now(), false)) AS cooling "
+            "(status='rejected' AND COALESCE(rejected_until > now(), false)) AS cooling, "
+            "(1 - (summary_embedding <=> %s::halfvec))::float8 AS cos "
             "FROM skills_lane.skill_gap_candidates "
             "WHERE kind='derive' AND (status IN ('observe','proposed','rejected') "
             "  OR (status='retired' AND updated_at > now() - (%s || ' days')::interval)) "
             "ORDER BY (status IN ('observe','proposed')) DESC, id",
-            (str(REOPEN_RETIRED_DAYS),),
+            (summary_vec, str(REOPEN_RETIRED_DAYS)),
         )
         .fetchall()
     )
@@ -359,8 +371,12 @@ def _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions)
         session_match = sj >= SESSION_JACCARD and not (
             new_toks and old_toks and tj < SIGNATURE_VETO_FLOOR
         )
-        if session_match or tj >= SIGNATURE_JACCARD:
-            rank = max(sj, tj * 0.9)  # session overlap weighted above signature tokens
+        # Two summaries that say the same thing are the same procedure, whatever the
+        # signatures look like (they are free text, see SUMMARY_COS).
+        cos = r.cos if r.cos is not None and r.cos >= SUMMARY_COS else 0.0
+        if session_match or tj >= SIGNATURE_JACCARD or cos:
+            # session overlap (ground truth) ranks above the two text legs
+            rank = max(sj, tj * 0.9, cos * 0.9)
             if rank > best_score:
                 best, best_score = (r.id, r.evidence or [], bool(r.cooling)), rank
     return best
@@ -443,7 +459,15 @@ def merge_candidate(
     cur = conn.cursor()
     sigkey = signature_key(signature, tools) if kind == "derive" else None
     new_sessions = _ev_sessions(evidence_entries)
-    match = _resolve_id(cur, kind, name, direction, target_skills, sigkey, new_sessions)
+    emb_lit = None
+    if do_embed and kind == "derive" and summary:
+        try:
+            emb_lit = vec_literal(embed([summary], "document")[0])
+        except Exception:
+            emb_lit = None
+    match = _resolve_id(
+        cur, kind, name, direction, target_skills, sigkey, new_sessions, summary_vec=emb_lit
+    )
 
     if match:
         cid, old_ev, cooling = match
@@ -460,12 +484,6 @@ def merge_candidate(
         _fill_session_dates(cur, evidence)  # the recurrence gate counts session days
 
     js, gs, jw, gw = _rollup(evidence)
-    emb_lit = None
-    if do_embed and kind == "derive" and summary:
-        try:
-            emb_lit = vec_literal(embed([summary], "document")[0])
-        except Exception:
-            emb_lit = None
     phr = json.dumps(trigger_phrasings or [])
     ev_json = json.dumps(evidence)
     tgt = list(target_skills or [])
@@ -562,9 +580,12 @@ def merge_candidate(
     # back to 'observe' so the gates below re-decide. The old reject evidence merged in
     # above still weighs against it (-3 grounded; for a derive it also keeps the salience
     # and recurrence gates shut, see _passes_gate), so reopening stays conservative.
+    # A reopened derive also drops its old draft: it was written from the evidence the row
+    # was rejected or retired on, and the draft pass only drafts a row that has none.
     if status in ("rejected", "retired"):
+        redraft = ", proposal_body=NULL, base_body_hash=NULL" if kind == "derive" else ""
         cur.execute(
-            "UPDATE skills_lane.skill_gap_candidates SET status='observe', "
+            f"UPDATE skills_lane.skill_gap_candidates SET status='observe'{redraft}, "
             "reject_reason=NULL, rejected_until=NULL, updated_at=now() WHERE id=%s",
             (rid,),
         )
