@@ -67,6 +67,23 @@ def test_a_session_block_keeps_the_lines_about_the_candidate():
     assert "abcdef123456" not in block and "TOKEN=<redacted>" in block
 
 
+def test_the_agents_own_memory_calls_are_not_part_of_the_procedure():
+    eps = [
+        _ep(
+            1,
+            "the app won't sign in on my tv",
+            "[tool:mcp__plugin_synapse_synapse__recall] adb tv app sign in logcat",
+        ),
+        _ep(2, None, "[tool:mcp__claude_ai_Synapse__recall_feedback] adb tv app sign in logcat"),
+        _ep(3, None, "[tool:mcp__plugin_synapse_synapse__remember] adb connect needs the tv ip"),
+        _ep(4, None, "[tool:Bash] adb connect 192.168.20.180:5555"),
+        _ep(5, None, "[tool:mcp__firecrawl__firecrawl_scrape] https://example.com/adb-logcat-docs"),
+    ]
+    block = SE.session_block("sess-adb-1", eps, SE.topic_tokens(_ROW))
+    assert "synapse" not in block.lower() and "$ adb connect" in block
+    assert "firecrawl_scrape" in block  # another server's tool is still a step
+
+
 def test_a_session_with_no_matching_call_gives_no_block():
     eps = [_ep(1, "sign in on my tv is broken", "[assistant] looking"), _EPS[2]]
     assert SE.session_block("sess-adb-1", eps, SE.topic_tokens(_ROW)) == ""
