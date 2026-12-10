@@ -41,6 +41,15 @@ _TOOL_LINE = re.compile(r"^\[tool:([\w:-]+)\]\s*(.*)$")
 _SKIP_TOOLS = frozenset(
     {"ToolSearch", "TodoWrite", "Skill", "Agent", "AskUserQuestion", "ScheduleWakeup"}
 )
+# The agent's own memory calls (Synapse recall / fetch / remember, under any server name).
+# They run in every session whatever the task, and their queries share words with any
+# topic: three of the first eight grounded drafts (2026-12-10) made "recall, then
+# recall_feedback" a step of the procedure.
+_MEMORY_TOOL = re.compile(
+    r"^mcp__[\w-]*synapse[\w-]*__(?:recall|recall_feedback|recall_full_turns|fetch|"
+    r"fetch_session|remember)$",
+    re.IGNORECASE,
+)
 # Words every candidate shares: matching on them would pull in any line.
 _GENERIC = frozenset(
     {
@@ -96,6 +105,8 @@ def _tool_calls(content: str) -> list[str]:
     for line in (content or "").splitlines():
         m = _TOOL_LINE.match(line)
         if not m or m.group(1) in _SKIP_TOOLS or not m.group(2).strip():
+            continue
+        if _MEMORY_TOOL.match(m.group(1)):
             continue
         name, detail = m.group(1), m.group(2).strip()
         out.append(f"$ {detail}" if name == "Bash" else f"[{name}] {detail}")

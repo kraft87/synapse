@@ -4,8 +4,9 @@
 
 Sequences the whole lane against the skills_lane ledger, reading its catalog from the
 skill_registry table (the client's skills_sync owns the disk<->registry publish):
-  1. consolidate    — embed any active skills missing a description embedding; overlap ->
-                      consolidate candidates (no disk access, no auto-merge)
+  1. consolidate    — embed any active skills missing a description embedding; skills whose
+                      descriptions embed alike are read side by side by a judge, and the
+                      pairs it says to merge are proposed (no disk access, no auto-merge)
   2. sync_usage     — episode [tool:Skill] markers -> skill_usage (+ dismissal); rollup into registry
   3. DERIVE         — gap scan -> cluster -> ledger (judge evidence)
   4. RETUNE         — under-trigger judge -> ledger retune/widen (judge evidence), each
@@ -32,6 +33,7 @@ skill_sync_routes.apply_candidate: a person's review accept, or the autopilot's 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from dataclasses import dataclass
 
@@ -48,13 +50,45 @@ from . import (
 )
 from . import skill_db_source as DB
 from . import skill_derive as SD
+from . import skill_doc as D
 from . import skill_ledger as L
 
 SM = SD.skill_measure
 
 PROPOSALS_DIR = config.PROPOSALS_DIR
-OVERLAP_COS = 0.90  # description-embedding cosine above this = consolidate candidate
-OVERLAP_TOP_K = 5  # cap consolidate nominations per run (avoid flooding the review queue)
+# Description-embedding cosine at which two skills are read side by side for a merge. The
+# old bar (0.90, no judge) found one pair in six months and never proposed it: on 2026-12-10
+# the closest two of the 38 active skills sat at 0.75. A cosine only nominates; the judge
+# below reads both skills and decides.
+OVERLAP_COS = float(os.environ.get("SKILLS_OVERLAP_COS", "0.65"))
+OVERLAP_JUDGE_CAP = 3  # pairs judged per run (one judge call each); the rest wait a night
+OVERLAP_BODY_CHARS = 6000  # each skill's body as the judge reads it
+
+_OVERLAP_PROMPT = """You maintain a library of Claude Code skills (SKILL.md procedure documents). The
+model picks a skill by matching the user's request against its description, so two skills that
+do the same job compete for the same requests and each one costs context in every session.
+
+Decide whether these two skills should be MERGED into one.
+
+merge: they cover the same job or one is a subset of the other, so one skill with one
+description would serve every request both serve now.
+distinct: they do different jobs, serve different requests, or one is a general method and the
+other a specific procedure. Sharing a domain, a tool or a few words is not a reason to merge.
+When unsure, answer distinct: a wrong merge loses a working skill.
+
+SKILL A: {a}
+<<<
+{a_body}
+>>>
+
+SKILL B: {b}
+<<<
+{b_body}
+>>>
+
+Output ONLY a JSON object, no prose:
+{{"verdict": "merge" | "distinct", "keep": "the name of the skill that should absorb the other, or null",
+ "reason": "one or two short sentences in plain words, no markdown"}}"""
 
 
 def _cosine(a, b):
@@ -77,16 +111,69 @@ class _UnembeddedSkillRow:
 
 @dataclass(frozen=True, slots=True)
 class _SkillEmbeddingRow:
-    """One active skill's description embedding (pgvector text, `[x,y,...]`)."""
+    """One active skill as the overlap pass reads it (embedding is pgvector text)."""
 
     name: str
+    scope: str | None
+    body: str
     description_embedding: str
+
+
+def _judge_overlap(a: _SkillEmbeddingRow, b: _SkillEmbeddingRow) -> dict | None:
+    """{verdict, keep, reason} for one pair, or None when the judge gave no usable answer."""
+    try:
+        raw = SM.run_judge(
+            _OVERLAP_PROMPT.format(
+                a=a.name,
+                b=b.name,
+                a_body=a.body[:OVERLAP_BODY_CHARS],
+                b_body=b.body[:OVERLAP_BODY_CHARS],
+            )
+        )
+    except Exception as e:
+        print(f"  overlap judge failed for {a.name}+{b.name}: {e}")
+        return None
+    obj = SM._extract_json(raw or "") or {}
+    verdict = str(obj.get("verdict") or "").strip().lower()
+    reason = " ".join(str(obj.get("reason") or "").split())[:400]
+    if verdict not in ("merge", "distinct") or not reason:
+        return None
+    keep = obj.get("keep") if obj.get("keep") in (a.name, b.name) else None
+    return {"verdict": verdict, "keep": keep, "reason": reason}
+
+
+def _overlap_memo(conn) -> dict:
+    cur = conn.cursor()
+    cur.execute("SELECT config->'overlap_judged' FROM skills_lane.skill_scan_cursor WHERE id=1")
+    row = cur.fetchone()
+    return (row[0] if row else None) or {}
+
+
+def _retire_stale_merges(conn) -> int:
+    """Retire open merge candidates that name a skill which is no longer active: the merge
+    was done by hand, or one side was retired."""
+    cur = conn.cursor()
+    cur.execute(
+        """UPDATE skills_lane.skill_gap_candidates c
+              SET status='retired', reject_reason='target_gone', updated_at=now()
+            WHERE c.kind='consolidate' AND c.status IN ('observe','proposed')
+              AND EXISTS (SELECT 1 FROM unnest(c.target_skills) t
+                           WHERE NOT EXISTS (SELECT 1 FROM skills_lane.skill_registry r
+                                              WHERE r.name = t AND r.status = 'active'))"""
+    )
+    n = cur.rowcount
+    conn.commit()
+    return n
 
 
 def consolidate_pass(conn, seen_ids):
     """Server-side: embed any active-skill descriptions that lack an embedding (Voyage), then
-    nominate near-duplicate skill pairs as consolidate candidates for human review. Reads the
-    skill_registry (published by the client's skills_sync); no disk access, no auto-merge."""
+    look for skills that should be one. Pairs in the same scope whose descriptions embed
+    alike (OVERLAP_COS) are read side by side by the judge, closest first, and a pair it
+    says to merge goes to the review queue as a proposed merge with its reason. A pair is
+    judged once per pair of bodies (skill_scan_cursor.config.overlap_judged). Reads the
+    skill_registry (published by the client's skills_sync); no disk access, no auto-merge:
+    a merge is done by hand and the review accept records it."""
     cur = conn.cursor()
 
     # (1) backfill description embeddings for active skills missing one.
@@ -109,38 +196,97 @@ def consolidate_pass(conn, seen_ids):
             )
         conn.commit()
 
-    # (2) overlap detection -> consolidate candidates (top-K most-similar pairs above threshold).
+    stale = _retire_stale_merges(conn)
+
+    # (2) nominate: same-scope pairs whose descriptions embed alike, closest first.
     embedded = (
         conn.cursor(row_factory=class_row(_SkillEmbeddingRow))
         .execute(
-            "SELECT name, description_embedding FROM skills_lane.skill_registry "
+            "SELECT name, scope, COALESCE(body, '') AS body, description_embedding "
+            "FROM skills_lane.skill_registry "
             "WHERE status='active' AND description_embedding IS NOT NULL"
         )
         .fetchall()
     )
-    rows = [
-        (r.name, [float(x) for x in str(r.description_embedding).strip("[]").split(",")])
+    vecs = {
+        r.name: [float(x) for x in str(r.description_embedding).strip("[]").split(",")]
         for r in embedded
-    ]
+    }
     cand = []
-    for i in range(len(rows)):
-        for j in range(i + 1, len(rows)):
-            c = _cosine(rows[i][1], rows[j][1])
+    for i in range(len(embedded)):
+        for j in range(i + 1, len(embedded)):
+            a, b = sorted((embedded[i], embedded[j]), key=lambda r: r.name)
+            if (a.scope or "global") != (b.scope or "global") or not a.body or not b.body:
+                continue
+            c = _cosine(vecs[a.name], vecs[b.name])
             if c >= OVERLAP_COS:
-                cand.append((c, *sorted([rows[i][0], rows[j][0]])))
-    cand.sort(reverse=True)
-    for c, a, b in cand[:OVERLAP_TOP_K]:
+                cand.append((c, a, b))
+    cand.sort(key=lambda t: -t[0])
+
+    # (3) judge the pairs not yet judged on these bodies; propose the merges.
+    memo, judged, merges = _overlap_memo(conn), 0, 0
+    for c, a, b in cand:
+        key, bodies = f"{a.name}+{b.name}", D.body_hash(a.body + "\x00" + b.body)
+        if (memo.get(key) or {}).get("bodies") == bodies:
+            continue
+        if judged >= OVERLAP_JUDGE_CAP:
+            break
+        verdict = _judge_overlap(a, b)
+        if verdict is None:
+            continue  # no answer: not recorded, so the pair is tried again tomorrow
+        judged += 1
+        cur.execute(
+            "UPDATE skills_lane.skill_scan_cursor SET config = jsonb_set("
+            "COALESCE(config,'{}'::jsonb), '{overlap_judged}', "
+            "COALESCE(config->'overlap_judged','{}'::jsonb) || %s::jsonb), updated_at=now() "
+            "WHERE id=1",
+            (json.dumps({key: {"bodies": bodies, "verdict": verdict["verdict"]}}),),
+        )
+        conn.commit()
+        if verdict["verdict"] != "merge":
+            continue
+        keep = f" Keep {verdict['keep']}." if verdict["keep"] else ""
         res = L.merge_candidate(
             conn,
             "consolidate",
-            f"{a}+{b}",
-            [{"session_id": None, "class": "judge", "signal": "overlap"}],
-            target_skills=[a, b],
-            summary=f"{a} and {b} have near-duplicate trigger descriptions (cos={c:.2f}); review for merge.",
+            key,
+            [{"session_id": None, "class": "judge", "signal": "overlap", "why": verdict["reason"]}],
+            target_skills=[a.name, b.name],
+            summary=f"{a.name} and {b.name} do the same job (cos={c:.2f}): "
+            f"{verdict['reason']}{keep}",
             do_embed=False,
         )
+        if res.get("id") is None:
+            continue
         seen_ids.add(res["id"])
-    return {"embedded": len(missing), "overlap_pairs": len(cand[:OVERLAP_TOP_K])}
+        if res["status"] == "observe":
+            # the judge read both skills: that is the review-worthy signal (the score gate
+            # needs three sightings, and a pair is sighted once)
+            L._mark_proposed(conn, cur, res["id"])
+            if L.queue_ready(conn):
+                cur.execute(
+                    "UPDATE skills_lane.skill_gap_candidates SET recommendation = %s::jsonb "
+                    "|| jsonb_build_object('at', now()) WHERE id=%s",
+                    (
+                        json.dumps(
+                            {
+                                "verdict": "accept",
+                                "reason": f"{verdict['reason']}{keep}",
+                                "source": "overlap_judge",
+                            }
+                        ),
+                        res["id"],
+                    ),
+                )
+            conn.commit()
+            merges += 1
+    return {
+        "embedded": len(missing),
+        "overlap_pairs": len(cand),
+        "judged": judged,
+        "merges": merges,
+        "stale_retired": stale,
+    }
 
 
 # -------------------------------------------------------------------- 2. usage sync
