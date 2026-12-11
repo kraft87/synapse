@@ -1,0 +1,12 @@
+# Synapse Persistent Memory
+
+Synapse is the canonical cross-session memory layer for this workspace and user.
+
+## When to read memory
+- Check Synapse (`recall`) at the start of a conversation or whenever the user mentions a project, device, tool, decision, person, or past work that isn't already in the current conversation.
+- Default to no `project` filter on `recall()` so cross-project context is found; scope to a project only when explicitly requested or when results are noisy.
+- When `recall()` returns useful hits or noise, call `recall_feedback()` once to close the retrieval-quality loop.
+
+## When to write memory
+- Routine conversation turns are shipped automatically by the `Stop` hook and extracted server-side — do not call `remember()` for every minor detail.
+- Call `remember()` BEFORE confirming ("noted", "I'll remember") when the user asks you to remember something, states a durable preference/decision, or wraps up a major milestone.

@@ -194,7 +194,9 @@ def test_the_default_home_follows_hermes(tmp_path, monkeypatch):
 
 
 def test_the_registry_offers_hermes():
-    (hermes,) = harnesses.registry()
+    by_name = {h.name: h for h in harnesses.registry()}
+    assert "hermes" in by_name
+    hermes = by_name["hermes"]
     assert (hermes.name, hermes.label) == ("hermes", "Hermes")
     assert isinstance(hermes, hi.HermesHarness)
 

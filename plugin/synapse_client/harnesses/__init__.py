@@ -42,6 +42,7 @@ class Harness(Protocol):
 
 def registry() -> list[Harness]:
     """Every harness this client knows, in the order the CLI offers them."""
+    from .agy.install import AgyHarness
     from .hermes.install import HermesHarness
 
-    return [HermesHarness()]
+    return [HermesHarness(), AgyHarness()]

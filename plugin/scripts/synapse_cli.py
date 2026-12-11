@@ -649,7 +649,11 @@ def cmd_install(args) -> int:
     url = _configured_url()
     if not url:
         return _fail("no server URL yet: run `synapse login` (or `synapse config url <url>`)")
-    options = {"hermes_home": args.hermes_home, "replace": args.replace}
+    options = {
+        "hermes_home": args.hermes_home,
+        "replace": args.replace,
+        "agy_home": args.agy_home,
+    }
     return _wire(
         url, args.harness, dry_run=args.dry_run, options={k: v for k, v in options.items() if v}
     )
@@ -871,9 +875,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     cfg.set_defaults(func=cmd_config)
 
-    ins = sub.add_parser("install", help="wire Claude Code, Codex or Hermes (no sign-in)")
+    ins = sub.add_parser(
+        "install", help="wire Claude Code, Codex, Hermes or Antigravity (no sign-in)"
+    )
     ins.add_argument(
-        "harness", nargs="?", help="claude, codex or hermes (default: every one found here)"
+        "harness", nargs="?", help="claude, codex, hermes or agy (default: every one found here)"
     )
     ins.add_argument("--dry-run", action="store_true")
     ins.add_argument(
@@ -883,6 +889,11 @@ def _parser() -> argparse.ArgumentParser:
         "--replace",
         action="store_true",
         help="Hermes: select Synapse even over another external memory provider",
+    )
+    ins.add_argument(
+        "--agy-home",
+        metavar="PATH",
+        help="Antigravity: its config dir (default $AGY_CONFIG_DIR, ~/.gemini/config)",
     )
     ins.set_defaults(func=cmd_install)
 
