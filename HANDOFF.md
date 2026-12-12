@@ -11,6 +11,23 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-11 — agy: Antigravity harness on the client core (plugin 0.25.0)
+
+**What changed**
+
+- **Antigravity (`agy`) harness adapter.** Added `plugin/synapse_client/harnesses/agy/` and registered it in the client harness registry (`synapse install agy`, `--agy-home`, `synapse status`, `synapse update`).
+- **Stdio MCP bridge.** Reads the server URL and device token from `~/.synapse/config.json` at runtime, so no secret is written into `mcp_config.json`.
+- **Hooks & turn upload.** Runs on `synapse_client` (`SessionStart` board/preferences/catch-up, `PreInvocation` recall nudge, `PreToolUse`/`PostToolUse`, and detached `Stop` turn upload as `client="antigravity"`).
+
+**What to do on each machine**
+
+- `synapse update` to pull client `0.25.0`.
+- On any machine running Antigravity, run `synapse install agy` once to wire the plugin (`synapse update` refreshes already-wired harnesses after that).
+
+**Proven**
+
+- Verified locally with `synapse install agy`, `synapse status`, `agy plugin list`, `agy plugin validate --strict`, and unit tests in `tests/test_agy_harness.py`.
+
 ## 2026-12-10 — install: fixes from a clean-machine quickstart test (plugin 0.24.24)
 
 **What changed**

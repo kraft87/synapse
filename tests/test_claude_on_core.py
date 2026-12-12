@@ -1028,7 +1028,7 @@ def test_the_registry_is_the_one_of_the_core_config_imported(scratch, tmp_path):
     harness = load_script("harness")
     assert harness.managed_root() == (home / "lib" / "9.9.9").resolve()
     loaded = sys.modules["synapse_client"]
-    assert [h.name for h in harness._core_registry()] == ["hermes"]
+    assert [h.name for h in harness._core_registry()] == ["hermes", "agy"]
     assert sys.modules["synapse_client"] is loaded
     assert Path(loaded.__file__).parents[1] == PLUGIN
     assert not hasattr(harness, "_forget_other_core")
