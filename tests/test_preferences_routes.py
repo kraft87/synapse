@@ -204,6 +204,8 @@ def test_the_block_served_with_the_board_is_scoped_like_the_route(conn, db_url):
         "  - (rule) User wants short answers",
     ]
     alpha = SurfaceTrust(trust="restricted", allowed_projects=("alpha",), known=True)
+    assert top_block(db_url, alpha) == ""  # nothing is labelled yet
+    conn.execute("UPDATE preferences SET audience = 'work-safe'")
     assert top_block(db_url, alpha) == "[Synapse preferences]\n  - (likes) User likes tabs in Go"
     # Nothing to show is no block at all, header included.
     assert top_block(db_url, UNKNOWN_SURFACE) == ""

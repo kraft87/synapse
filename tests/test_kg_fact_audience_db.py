@@ -234,7 +234,8 @@ def test_restricted_recall_serves_the_same_facts(kg, cutover, db_url):
     sink: list[str] = []
     with warn_sink(sink):
         out = _recall_engine(db_url).recall("widget", surface=restricted)
-    assert {f["id"].removeprefix("f:") for f in out["facts"]} == SERVED
+    # A credential is served by the label alone: no unlabelled fact, however old.
+    assert {f["id"].removeprefix("f:") for f in out["facts"]} == {f"{leg}-safe" for leg in LEGS}
     assert "warnings" not in out and sink == []
     out_full = _recall_engine(db_url).recall("widget", surface=full)
     assert {f["id"].removeprefix("f:") for f in out_full["facts"]} == EVERY

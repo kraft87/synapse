@@ -188,7 +188,7 @@ def test_a_restricted_serve_records_only_what_it_was_shown(conn, db_url):
     with _client(db_url, resolve_trust=lambda _r: work) as client:
         body = client.get("/context?parts=board,preferences&session=w", headers=_AUTH).json()
     (row,) = _rows(conn)
-    assert row["trust"] == "restricted" and row["surface_id"] == "dev-work"
+    assert row["trust"] == "work-safe" and row["surface_id"] == "dev-work"
     assert row["note_ids"] == _ids(body["text"], "n") == []  # every note is personal
     assert row["event_ids"] == _ids(body["text"], "t")
     assert row["pref_ids"] == [] and row["prefs_text"] == body["preferences"] == ""

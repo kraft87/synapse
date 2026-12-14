@@ -2,10 +2,10 @@
 
 ``notes.audience`` was filled three ways: stated on ``remember()``, derived from the
 writing device, derived from the note's project. Only the first is a decision about the
-text. Under the label rule (``ingestion.surfaces.serve_labelled``) a work-safe credential
+text. A work-safe credential
 is served a note by :data:`ingestion.surfaces.NOTE_LABEL_SQL`: the stored audience when it
 was stated (``audience_source = 'explicit'``), otherwise ``content_audience``, the verdict
-this stage writes. With the rule off nothing reads the verdict.
+this stage writes.
 
 The labeller is the episode one (:mod:`ingestion.episode_audience`) on another table:
 

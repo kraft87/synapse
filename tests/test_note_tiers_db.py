@@ -188,7 +188,7 @@ def test_work_safe_write_never_edits_a_matching_personal_note(conn, tiers, confi
     register_restricted(conn, ["alpha"])
     personal = _seed(tiers, audience="personal")
     confirm("same")
-    res = _write(tiers, project="alpha")  # on the allowlist: derives work-safe
+    res = _write(tiers, project="alpha", caller_restricted=True)
     assert res["outcome"] == "created" and res["note_id"] != personal
     assert res["audience"] == "work-safe"
     assert _row(conn, personal) == (_OLD_HOOK, _OLD_BODY, "personal", None)

@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import secrets
 import time
 from dataclasses import dataclass, replace
@@ -83,8 +82,7 @@ WORK_SAFE_TRUST = "work-safe"
 LEGACY_TRUST = "restricted"
 
 #: The ``allowed_projects`` entry that puts every project in a work-safe credential's
-#: scope, items with no project included. It counts only under the label rule
-#: (:func:`serve_labelled`); as a plain allowlist entry it matches no project.
+#: scope, items with no project included.
 ALL_PROJECTS = "*"
 STATUSES = ("approved", "revoked")
 
@@ -97,21 +95,6 @@ REVOKED = "revoked"
 DEFAULT_AUDIENCE = "personal"
 #: The audience a work-safe credential is served.
 RESTRICTED_AUDIENCE = "work-safe"
-
-#: The rollout switch for the label rule. Off (the default), a work-safe credential is
-#: served exactly what a restricted surface was served before schema 072/073: its project
-#: allowlist, its own uploads, the work-safe notes tier, provenance-proven facts. On, ONE
-#: rule covers every kind of item: it is served iff it is labelled ``work-safe`` AND its
-#: project is in the credential's scope (web research has no project: label only). An
-#: unlabelled item is never served; the caller's own uploads stay readable. Turn it on
-#: once the labellers have covered the store (``synapse-admin labels``).
-SERVE_LABELLED_ENV = "SYNAPSE_SERVE_LABELLED"
-
-
-def serve_labelled() -> bool:
-    """True when :data:`SERVE_LABELLED_ENV` turns the label rule on. Read on every call,
-    so it follows the process environment and nothing caches a stale answer."""
-    return os.environ.get(SERVE_LABELLED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def normalize_trust(value: str | None) -> str:
@@ -127,7 +110,7 @@ def normalize_trust(value: str | None) -> str:
 
 
 class LabelledAllowlist(list):  # type: ignore[type-arg]
-    """A work-safe credential's project scope under the label rule (:func:`serve_labelled`).
+    """A work-safe credential's project scope under the label rule.
 
     It is a list, so every read path that takes an allowlist takes it unchanged. The type
     is the message: the functions that spell a scope predicate (:func:`episode_scope_sql`,
@@ -243,13 +226,11 @@ class SurfaceTrust:
     @property
     def reported(self) -> str:
         """The trust value a reply states. ``full`` is ``full``. A work-safe credential is
-        ``work-safe`` once the label rule serves it; until then, and always for a caller
-        with no credential row, it is the pre-073 ``restricted``: replies with the switch
-        off stay what they were, and released clients key their not-enrolled notice on
-        that word."""
+        ``work-safe``. A caller with no credential row is the pre-073 ``restricted``:
+        released clients key their not-enrolled notice on that word."""
         if not self.restricted:
             return self.trust
-        return WORK_SAFE_TRUST if self.known and serve_labelled() else LEGACY_TRUST
+        return WORK_SAFE_TRUST if self.known else LEGACY_TRUST
 
     @property
     def project_filter(self) -> list[str] | None:
@@ -261,15 +242,13 @@ class SurfaceTrust:
         credential-bound restricted surface additionally reads the rows it ingested
         itself: :attr:`own_surface` always travels with this filter (schema 057).
 
-        Under the label rule (:func:`serve_labelled`) it is a :class:`LabelledAllowlist`:
+        It is a :class:`LabelledAllowlist`:
         the same list, which the scope functions read as "and the row must be labelled
         work-safe", with the ``*`` scope marked on it.
         """
         if not self.restricted:
             return None
-        if serve_labelled():
-            return LabelledAllowlist(self.allowed_projects, self.all_projects)
-        return list(self.allowed_projects)
+        return LabelledAllowlist(self.allowed_projects, self.all_projects)
 
     @property
     def stamp_surface_id(self) -> str | None:
@@ -300,9 +279,7 @@ class SurfaceTrust:
         label rule it is a :class:`ScopedAudience`: the tier and the project scope."""
         if not self.restricted:
             return None
-        if serve_labelled():
-            return ScopedAudience(RESTRICTED_AUDIENCE, self.allowed_projects, self.all_projects)
-        return RESTRICTED_AUDIENCE
+        return ScopedAudience(RESTRICTED_AUDIENCE, self.allowed_projects, self.all_projects)
 
 
 def episode_scope_sql(
@@ -718,10 +695,9 @@ def derive_audience(
     2. ``caller_restricted`` — a write from a REGISTERED restricted surface defaults
        ``work-safe``, symmetric with what that host is allowed to read (otherwise notes
        written at work vanish from the work board on the next session).
-    3. ``project`` in the union of work-safe surfaces' allowlists ⇒ ``work-safe``. Only
-       while the label rule is off (:func:`serve_labelled`): the rule ties a note's label
-       to the scopes that exist when it is written, which the label rule must not do.
-    4. Otherwise ``personal``.
+    3. Otherwise ``personal``. The note's project never decides: that would tie a
+       note's label to the credential scopes that exist when it is written. The
+       classifier's verdict on the text serves it instead (schema 074).
 
     Note that an UNKNOWN surface must not set ``caller_restricted``: unknown restricts
     reads, but it must never widen a write.
@@ -732,13 +708,9 @@ def derive_audience(
         return explicit
     if caller_restricted:
         return RESTRICTED_AUDIENCE
-    if serve_labelled():
-        # Under the label rule a credential's scope decides what it READS. It must not
-        # also decide what a note is labelled, or widening one credential's scope would
-        # relabel every later note of that project for all of them. Rule 3 is off.
-        return DEFAULT_AUDIENCE
-    if project and project.lower() in {p.lower() for p in restricted_project_union(db)}:
-        return RESTRICTED_AUDIENCE
+    # A credential's scope decides what it READS. It never decides what a note is
+    # labelled, or widening one credential's scope would relabel every later note of that
+    # project for all of them. An unstated audience waits for the classifier's verdict.
     return DEFAULT_AUDIENCE
 
 
@@ -824,21 +796,6 @@ def _insert_surface(
     return _surface_row(row)
 
 
-def _approved_restricted_projects(conn: Any) -> list[str]:
-    """Every project an approved restricted surface may already read.
-
-    A second work machine should see the same work projects as the first; making the
-    operator re-list them by hand is how a scope silently drifts between devices. Same
-    set audience derivation reads for precedence rule 3.
-    """
-    rows = conn.execute(
-        "SELECT DISTINCT unnest(allowed_projects) AS project FROM surfaces "
-        "WHERE trust <> 'full' AND status = 'approved'"
-    ).fetchall()
-    # "Every project" is one credential's stated scope, never something to inherit.
-    return sorted(str(r["project"]) for r in rows if r["project"] not in (None, "", ALL_PROJECTS))
-
-
 def mint_surface(
     db_url: str,
     label: str | None,
@@ -865,12 +822,9 @@ def mint_surface(
     CLIENTS, not for humans: the plugin's install prompt makes the person choose (and
     defaults to personal, the single-user common case), so an enrollment that arrives
     with no stated role came from a client that did not ask — and an unasked question
-    must not resolve to full access. With the label rule off, a work-safe surface with
-    no stated projects inherits the union of what other approved work-safe surfaces
-    already read (never the ``*`` scope; released clients rely on this); empty when there
-    are none, which serves only what that device uploads itself (schema 057). With the
-    rule on (:func:`serve_labelled`, read in THIS process) nothing is inherited: an
-    unstated scope is empty.
+    must not resolve to full access. A work-safe surface with no stated projects gets
+    an empty scope, which serves only what that device uploads itself (schema 057).
+    Nothing is inherited from other devices.
     """
     granted = normalize_trust(trust)
     explicit = (
@@ -884,13 +838,10 @@ def mint_surface(
             with conn.transaction():
                 projects: list[str] = []
                 if granted == WORK_SAFE_TRUST:
+                    # An unstated scope is no project: inheriting another device's scope
+                    # would hand a new credential a scope nobody chose for it.
                     if explicit is not None:
                         projects = explicit
-                    elif not serve_labelled():
-                        projects = _approved_restricted_projects(conn)
-                    # Under the label rule an unstated scope is no project: inheriting was
-                    # a way to give a second work machine the first one's allowlist, and
-                    # it would hand a new credential a scope nobody chose for it.
                 surface = _insert_surface(
                     conn,
                     surface_id=_new_surface_id(),

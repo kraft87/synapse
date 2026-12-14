@@ -42,16 +42,14 @@ That is a strictly higher bar than holding a bearer, and it is the right shape f
 recovery tool — hard to reach casually, always available to whoever owns the box.
 
 **Labels** prints how much of the store carries an audience label, by kind (work-safe,
-personal, pending). The label rule (``SYNAPSE_SERVE_LABELLED``) serves a work-safe
-credential nothing that is still pending, so this is the number to read before turning it
-on. ``--run`` works through the backlog with the poller's own labelling stages
-(:mod:`ingestion.audience_labels`); it needs the LLM provider settings the poller has, so
+personal, pending). A work-safe credential is served nothing that is still pending, so
+this is the number to read after an upgrade or an import. ``--run`` works through the
+backlog with the poller's own labelling stages (:mod:`ingestion.audience_labels`); it needs the LLM provider settings the poller has, so
 run it in the poller's container. It can be stopped and started again at any point.
 
 DSN from ``--db-url``, else ``SYNAPSE_DB_URL`` (already set in every container's env).
-``mint`` defaults to work-safe, inheriting the project scope other approved work-safe
-devices already have; a recovery tool that over-grants by omission is worse than no
-tool. ``--projects '*'`` is every project (it counts only under the label rule).
+``mint`` defaults to work-safe with an empty project scope; a recovery tool that
+over-grants by omission is worse than no tool. ``--projects '*'`` is every project.
 ``bootstrap`` is the one exception and says so.
 """
 
@@ -71,16 +69,12 @@ from ingestion.surfaces import (
     list_surfaces,
     mint_surface,
     revoke_surface,
-    serve_labelled,
 )
 
 
 def _grant(args: argparse.Namespace) -> tuple[str, list[str] | None]:
-    """(trust, projects). ``None`` projects means "unstated", which lets a work-safe
-    surface inherit the scope other work-safe surfaces already have — the usual intent
-    for a second work machine, and never wider than what already exists. Under the label
-    rule (``SYNAPSE_SERVE_LABELLED`` in this process) nothing is inherited: unstated is
-    an empty scope."""
+    """(trust, projects). ``None`` projects means "unstated", which for a work-safe
+    surface is an empty scope: nothing is inherited from other devices."""
     projects = [p.strip() for p in (args.projects or "").split(",") if p.strip()]
     return ("full" if args.full else WORK_SAFE_TRUST), (projects or None)
 
@@ -109,8 +103,6 @@ def _labels(args: argparse.Namespace) -> int:
         rows = audience_labels.coverage(conn)
     for r in rows:
         print(r.line())
-    state = "on" if serve_labelled() else "off"
-    print(f"label rule (SYNAPSE_SERVE_LABELLED) in this process: {state}")
     if any(r.missing for r in rows):
         return 2
     return 0 if audience_labels.complete(rows) else 1

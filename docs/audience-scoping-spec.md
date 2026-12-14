@@ -136,21 +136,17 @@ whenever the text is rewritten.
 - The rules are the fact labeller's prompt (P1 to P6): job search, interviews,
   recruiters, offers, salary and career moves are `personal` (P3).
 
-**Rollout switch.** `SYNAPSE_SERVE_LABELLED`, off by default. Off, a work-safe credential
-is served exactly as a restricted surface was before 072: no read path looks at the new
-labels, and the SQL is the old SQL (tests pin the text). On, the rule above replaces the
-per-kind filters for every work-safe credential, the work laptop included. A later
-release removes the old path and the switch. Until the switch is on, do not mint a
-work-safe credential for a harness that passes what it reads to a party outside the
-owner's control; no cheap server-side guard exists for this, because with the switch off
-nothing distinguishes that credential from a work laptop's.
+**No switch.** The rule shipped behind `SYNAPSE_SERVE_LABELLED` (off by default) so the
+code could deploy before an existing store was labelled. The switch is removed: the rule
+above is the serve of every work-safe credential, the work laptop included. Items that
+are not labelled yet are not served; `synapse-admin labels` shows what is pending.
 
 **Note labels no longer follow scopes.** Precedence rule 3 (a project some restricted
 surface reads makes a note `work-safe`) ties a note's label to the scopes that exist when
 it is written. Under the label rule, adding a project to one credential's scope would
-then relabel every later note of that project for all credentials. With the switch on,
-rule 3 is off: a note is `work-safe` only when `remember` is told so (rule 1) or a
-work-safe credential wrote it (rule 2). With the switch off, rule 3 works as before.
+then relabel every later note of that project for all credentials. Rule 3 is removed:
+a note is `work-safe` only when `remember` is told so (rule 1) or a work-safe credential
+wrote it (rule 2).
 
 **Notes under the label rule (schema 074).** `notes.audience` is not a statement about
 the text unless the user made it: rule 2 (the writing device) and rule 3 and the 053
@@ -168,9 +164,7 @@ directly.
 - The served label is `CASE WHEN audience_source = 'explicit' THEN audience ELSE
   content_audience END` (`surfaces.NOTE_LABEL_SQL`). A stated audience wins over the
   classifier in both directions; anything else follows the text; no verdict is no serve.
-- `notes.audience` itself is never rewritten by the labeller, so with the switch off
-  every caller is served what it was served before, and the switch can be turned off
-  again.
+- `notes.audience` itself is never rewritten by the labeller.
 - A restatement that passes `audience` makes the note's audience stated. One that does
   not keeps the stored audience and its source (the existing rule: rephrasing never
   reclassifies).
@@ -186,10 +180,10 @@ directly.
 **The write side under the label rule.** A work-safe credential's `remember` is matched
 with its notes filter (`SurfaceTrust.audience_filter`, a `ScopedAudience`), so only
 notes it could be served are candidates for the confirm call, an update or a
-retirement. With the switch off the match is the `work-safe` tier, as before.
+retirement.
 
 **Mint under the label rule.** A mint or enroll without stated projects gets an empty
-scope. Inheriting the other credentials' union stays the behaviour with the switch off.
+scope. Nothing is inherited from the other credentials.
 
 **Open points.**
 
@@ -265,9 +259,8 @@ the normal path silently useless gets worked around rather than understood. The 
 default lives one layer down: the SERVER treats an *unstated* role as `restricted`, so a
 client that never asked the question cannot resolve it to full access. Human says
 nothing ⇒ personal; software says nothing ⇒ restricted. A restricted enrollment that
-names no projects inherits the union of what approved restricted surfaces already read
-(a second work machine should see the same work projects as the first); an explicit `[]`
-still means empty.
+names no projects gets an empty scope (it once inherited the union of what approved
+restricted surfaces read; the label rule removed that).
 
 **`POST /surfaces/mint`** is the same operation for a machine that will never run a
 browser flow — a headless box, a service, a container. It is `admin`-gated, so it needs

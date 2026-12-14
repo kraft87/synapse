@@ -1,9 +1,9 @@
 """Who may read an episode: the audience label on ``episodes`` (schema 072).
 
-Under the label rule (``ingestion.surfaces.serve_labelled``) a work-safe credential is
+A work-safe credential is
 served an episode only when it is labelled ``work-safe`` and its project is in the
 credential's scope (``ingestion.surfaces.episode_scope_sql``). Full trust never looks at
-the label, and neither does anything while the rule is off. The vocabulary is the notes,
+the label. The vocabulary is the notes,
 web and fact one (:data:`ingestion.surfaces.AUDIENCES`).
 
 An episode is a whole conversation turn: the user's words, the reply, and every tool call

@@ -85,7 +85,7 @@ def _top_rows(
     recording where it came from, so that ref cannot prove which device the text is
     from.
 
-    Under the label rule (``surfaces.serve_labelled``) a preference must also be labelled
+    A preference must also be labelled
     ``work-safe`` (schema 072; the label is cleared whenever a merge rewrites the text),
     and the ``*`` scope drops the project test. On a database without 072 that statement
     fails and the caller serves nothing."""

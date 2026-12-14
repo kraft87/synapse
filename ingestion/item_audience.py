@@ -1,6 +1,6 @@
 """Who may read a timeline event or a preference: their audience labels (schema 072).
 
-Under the label rule (``ingestion.surfaces.serve_labelled``) a work-safe credential is
+A work-safe credential is
 served a timeline event or a standing preference only when it is labelled ``work-safe``
 and its project is in the credential's scope. Both are one sentence of text, like a KG
 fact, so they are labelled the way facts are: :func:`ingestion.fact_audience.classify_batch`
