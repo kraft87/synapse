@@ -100,8 +100,8 @@ service, a container):
 /synapse-devices mint "<label>" [--full] [--projects a,b]
 ```
 
-Defaults to work-safe, inheriting the project scope other work-safe devices already have
-(`--projects '*'` is every project; see [Two trust levels](#two-trust-levels)).
+Defaults to work-safe with an empty project scope: state the projects, or `--projects '*'`
+for every project (see [Two trust levels](#two-trust-levels)).
 The token prints once. On the target machine, run `synapse login --token`. Use a
 `SYNAPSE_INGEST_TOKEN` environment variable only where there is no config file to hold it,
 such as a service or container.
@@ -120,8 +120,8 @@ answered it is the person who just authenticated.
 - **personal** (default): full trust. The single-user common case is a machine that should
   see everything, and a default that makes the normal path silently useless gets worked
   around rather than understood.
-- **work**: work-safe (released clients send its old name, `restricted`). Work-safe notes
-  plus an allowlist of projects, so personal memory is
+- **work**: work-safe (released clients send its old name, `restricted`). Only items
+  labelled work-safe, inside a scope of projects, so personal memory is
   never served on employer-owned hardware.
 
 The narrow default lives one layer down: the *server* treats an unstated role as work-safe.
@@ -135,30 +135,23 @@ credential may read.
 | Trust | Reads |
 | --- | --- |
 | `full` | Everything. |
-| `work-safe` | With `SYNAPSE_SERVE_LABELLED` off (the default): what the tables in the next section say, the serve this level has always had. With it on: only items labelled `work-safe`, inside the credential's project scope, plus its own uploads. |
+| `work-safe` | Only items labelled `work-safe`, inside the credential's project scope, plus its own uploads. |
 
 `work-safe` was called `restricted` before schema 073. It is the same level: 073 renames
 the stored rows, and for one release the server reads the old spelling wherever it comes
 in (a row the migration has not reached, the `trust` field released clients send to
-enroll or mint, an OAuth claim). Replies keep saying `restricted` while the switch is off,
-and always for a caller with no credential, because released clients key their
-not-enrolled notice on that word. The rest of this document says "restricted" where it
-describes the serve with the switch off.
+enroll or mint, an OAuth claim). A reply to a caller with no credential still says
+`restricted`, because released clients key their not-enrolled notice on that word.
 
 A credential is minted per harness install: one coding agent on one machine. A machine can
 hold a `full` credential for one harness and a `work-safe` one for another.
 
 **Project scope** is `allowed_projects`: a list of projects, or the single entry `*` for
 every project (`synapse-admin mint <label> --projects '*'`). An empty list is no project.
-`*` counts only with the switch on; with it off it is an ordinary entry that matches no
-project. With the switch off, a credential minted or enrolled without a stated scope
-inherits the union of the other work-safe credentials' lists (never `*`); released
-clients rely on that for a second work machine. With the switch on nothing is inherited:
-an unstated scope is empty, and the credential reads only its own uploads until a scope
-is stated. The switch is read in the process that mints (`synapse-admin mint` reads its
-own environment).
+Nothing is inherited: a credential minted or enrolled without a stated scope has an empty
+one, and reads only its own uploads until a scope is stated.
 
-### The label rule (`SYNAPSE_SERVE_LABELLED=1`)
+### The label rule
 
 One rule for every kind of item: **it is served iff it is labelled `work-safe` AND its
 project is in the credential's scope.** An unlabelled item is never served.
@@ -172,8 +165,8 @@ project is in the credential's scope.** An unlabelled item is never served.
 | KG facts | `kg_relationships.audience` (066), with no fall-through for facts from before 066 | every source project in the list (056) | none; the label alone decides |
 | Web research | `web_artifacts.audience` (063) | none: web research has no project | none |
 
-The credential's own uploads stay readable whatever their label (schema 057), as before.
-Full trust is not affected by the switch.
+The credential's own uploads stay readable whatever their label (schema 057). Full trust
+reads everything and never looks at a label. There is no setting that turns the rule off.
 
 **Where the labels come from.** The poller labels every episode, newest first, from its
 whole text (the user's words, the reply, and every tool result quoted in the turn), in
@@ -187,11 +180,11 @@ label, so it is judged again before it is served. Every window of a turn starts 
 the request the turn answers, so a window from the middle of a tool result is not judged
 out of context.
 
-**Notes (schema 074).** `notes.audience` was filled three ways: stated on `remember`,
-derived from the writing device, derived from the note's project. Only the first is a
-decision about the text. So a note also gets a verdict on its text (hook and body, same
+**Notes (schema 074).** `notes.audience` is stated on `remember` or derived from the
+writing device (older rows were also derived from the note's project). Only a stated
+audience is a decision about the text. So a note also gets a verdict on its text (hook and body, same
 classifier), in `notes.content_audience`, and `notes.audience_source` records whether the
-stored audience was stated (`explicit`) or derived. Under the label rule:
+stored audience was stated (`explicit`) or derived:
 
 - A stated audience decides, in both directions. `remember(audience="work-safe")` is
   served whatever the classifier would say, and `audience="personal"` is never served.
@@ -212,10 +205,7 @@ stored audience was stated (`explicit`) or derived. Under the label rule:
   are treated as derived. To keep a hand-reviewed audience, state it again with
   `remember(..., audience=...)`.
 
-With the switch off none of this is read: `notes.audience` decides, and it is not
-rewritten.
-
-**`remember` from a work-safe credential.** With the switch on, the write is reconciled
+**`remember` from a work-safe credential.** The write is reconciled
 only against notes the credential could be served (label and scope). It cannot update or
 retire a note outside its scope, and the outcome tells it nothing about one.
 
@@ -255,38 +245,24 @@ embeddings and both search indexes present: about 4 ms per episode, and the inde
 by about 40 percent until the space is reused. Run `VACUUM (ANALYZE) episodes` after the
 backfill; `REINDEX INDEX CONCURRENTLY` on the vector and BM25 indexes is optional.
 
-**Rollout.** Leave the switch off until `synapse-admin labels` shows nothing pending,
-then set `SYNAPSE_SERVE_LABELLED=1` on the MCP server (and in the environment
-`synapse-admin mint` runs in). With the switch off, a work-safe
-credential is served by project and not by label, so **do not mint a work-safe credential
-for a harness that sends what it reads to a party outside your control until the switch
-is on.** The server cannot enforce this for you: with the switch off it has no rule that
-tells such a credential from a work laptop's.
+**After an upgrade or an import.** Items that are not labelled yet are not served to a
+work-safe credential. Run `synapse-admin labels` to see what is pending, and
+`synapse-admin labels --run` to work through it.
 
-## What a restricted machine is served
+## What else a work-safe machine is served
 
-This is the serve of a work-safe credential with `SYNAPSE_SERVE_LABELLED` off, the default.
+| Path | Served |
+| --- | --- |
+| `/config/*` | its own mirrored config only; proposals mined only from its own sessions |
+| `/skills/*`, `skill://` resources | only `project:<p>` skills for projects in its scope (any case); no global skill; publish only there; no retire, scope change or review |
 
-| Path | Notes | Episodes / timeline | KG facts |
-| --- | --- | --- | --- |
-| `GET /context` (board) | `audience='work-safe'` only | filtered to the project allowlist plus the machine's own uploads, NULL project excluded | n/a |
-| `recall` / `POST /recall` | `audience='work-safe'` only | both legs filtered to the allowlist plus own uploads | only facts whose source episodes all sit in allowlisted projects (schema 056) and that are labelled `work-safe` (schema 066; a fact from before 066 that was never labelled follows the allowlist alone). No facts at all while the label is absent |
-| `recall_full_turns` | n/a | same as recall | n/a |
-| `fetch(ids)` | `audience='work-safe'` only | same as recall | n/a |
-| `fetch_session` | n/a | same as recall, on the probe and both row reads | n/a |
-| `POST /timeline/recent` | n/a | same as the board, except that the board also leaves out the projects in `SYNAPSE_BOARD_HIDE_PROJECTS` / `SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS` and this route does not | n/a |
-| `GET /preferences/top`, and the preferences block of `GET /context` | n/a | preferences from allowlisted projects only | n/a |
-| `/config/*` | n/a | its own mirrored config only; proposals mined only from its own sessions | n/a |
-| `/skills/*`, `skill://` resources | n/a | only `project:<p>` skills for allowlisted projects (any case); no global skill; publish only there; no retire, scope change or review | n/a |
-
-The knowledge graph is one memory per owner, so what a restricted machine may be served is
+The knowledge graph is one memory per owner, so what a work-safe machine may be served is
 decided fact by fact, by the audience label and the sessions a fact came from, and never by
-which graph holds it. A fact written after schema 066 is served to a restricted machine
-only once the labeller has marked it `work-safe`; until then it is held back, however its
-sessions sit against the allowlist. Without the label (schema 066 not applied) a restricted
-machine is served no facts at all, never the allowlist rule alone. The boot guard prevents
-that state unless it is switched off (`SYNAPSE_SCHEMA_CHECK=0`) or could not reach the
-database when the service started, in which case it logs a warning and does not look again.
+which graph holds it. A fact is served only once the labeller has marked it `work-safe`.
+Without the label column (schema 066 not applied) a work-safe machine is served no facts at
+all. The boot guard prevents that state unless it is switched off (`SYNAPSE_SCHEMA_CHECK=0`)
+or could not reach the database when the service started, in which case it logs a warning
+and does not look again.
 
 `fetch` and `fetch_session` are filtered because ids are sequential integers: an unfiltered
 drill-down would let a restricted caller enumerate exactly what the board withholds. A session

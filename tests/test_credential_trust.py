@@ -227,14 +227,14 @@ def test_an_unstated_role_enrolls_work_safe(clean, db_url):
     assert r.json()["surface"]["trust"] == "work-safe"
 
 
-def test_a_restricted_enrollment_inherits_the_existing_work_scope(clean, db_url):
-    """A second work machine should see the same work projects as the first. Making the
-    operator re-list them by hand is how a scope silently drifts between devices."""
+def test_a_restricted_enrollment_inherits_no_scope(clean, db_url):
+    """An enrollment with no stated projects gets an empty scope. Inheriting the first
+    work machine's scope would hand a new credential a scope nobody chose for it."""
     register_device(clean, "work1", trust="restricted", projects=["work-a", "work-b"])
     idp = _FakeIdP()
     with _client(db_url, idp=idp) as client:
         r = client.post("/surfaces/enroll", json=_enroll_body(trust="restricted"))
-    assert r.json()["surface"]["allowed_projects"] == ["work-a", "work-b"]
+    assert r.json()["surface"]["allowed_projects"] == []
 
 
 def test_an_explicit_empty_allowlist_still_means_empty(clean, db_url):

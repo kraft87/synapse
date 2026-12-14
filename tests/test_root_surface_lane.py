@@ -110,7 +110,7 @@ def lane(conn, db_url, monkeypatch):
         for hook, audience in ((_PERSONAL, "personal"), (_WORK_SAFE, "work-safe")):
             db.insert_note(
                 owner_id=_OWNER,
-                project=None,
+                project="alpha",  # inside the work device's scope
                 type="user",
                 hook=hook,
                 body=f"Body of: {hook}",
@@ -118,6 +118,7 @@ def lane(conn, db_url, monkeypatch):
                 embed_model=None,
                 source_ref=None,
                 audience=audience,
+                audience_source="explicit",
             )
     finally:
         db.close()
@@ -187,7 +188,7 @@ def test_context_devices_are_served_their_own_row(http):
 
     # A restricted device naming the full-trust row keeps its own scope (unchanged).
     work = http.get(f"/context?surface={_FULL_ROW}", headers=_bearer(_WORK_DEVICE)).json()
-    assert work["trust"] == "restricted"
+    assert work["trust"] == "work-safe"
     assert _PERSONAL not in work["text"] and _WORK_SAFE in work["text"]
 
 

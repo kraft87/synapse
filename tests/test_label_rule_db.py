@@ -3,9 +3,7 @@ are schema 072, ``test_audience_labels_db.py``).
 
   * **Schema 073.** ``restricted`` rows become ``work-safe``; both spellings stay legal
     and resolve to the same verdict; a mint before 073 stores the old spelling.
-  * **Off is the old serve.** With ``SYNAPSE_SERVE_LABELLED`` unset a work-safe credential
-    is served what a restricted surface was: labels are not read on any path.
-  * **On is one rule.** An item is served iff it is labelled work-safe and its project is
+  * **One rule.** An item is served iff it is labelled work-safe and its project is
     in scope, on every read path; ``*`` is every project; own uploads stay readable; an
     unlabelled item is never served. The leak test at the end is the done criterion: a
     credential scoped to one project is served nothing personal.
@@ -98,16 +96,6 @@ def corpus(clean):
     return seed_corpus(clean)
 
 
-@pytest.fixture()
-def off(monkeypatch):
-    monkeypatch.delenv(surfaces.SERVE_LABELLED_ENV, raising=False)
-
-
-@pytest.fixture()
-def on(monkeypatch):
-    monkeypatch.setenv(surfaces.SERVE_LABELLED_ENV, "1")
-
-
 # ---------------------------------------------------------------------------
 # Schema 073: two trust levels
 # ---------------------------------------------------------------------------
@@ -179,11 +167,11 @@ def test_before_073_the_work_safe_level_is_stored_in_the_old_spelling(clean, db_
         assert surfaces._stored_trust(c, "post-073", "work-safe") == "work-safe"
 
 
-def test_an_unstated_scope_inherits_the_others_but_never_every_project(clean, db_url):
+def test_an_unstated_scope_is_empty_and_a_stated_one_is_kept(clean, db_url):
     register_device(clean, "tok-1", trust="work-safe", projects=[WORK], surface_id="one")
     register_device(clean, "tok-2", trust="work-safe", projects=["*"], surface_id="two")
-    inherited = mint_surface(db_url, "second laptop", None, None)["surface"]
-    assert inherited["trust"] == "work-safe" and inherited["allowed_projects"] == [WORK]
+    unstated = mint_surface(db_url, "second laptop", None, None)["surface"]
+    assert unstated["trust"] == "work-safe" and unstated["allowed_projects"] == []
     stated = mint_surface(db_url, "harness", "work-safe", ["*"])["surface"]
     assert stated["allowed_projects"] == ["*"]
 
@@ -206,19 +194,8 @@ def test_either_spelling_of_the_level_starts_the_label_stages(clean, db_url, mon
         assert label_of(clean, "episodes", ep)[0] == "work-safe"
 
 
-@pytest.mark.parametrize("value,state", [(None, "off"), ("1", "on")])
-def test_the_admin_readout_names_the_switch(clean, db_url, capsys, monkeypatch, value, state):
-    if value is None:
-        monkeypatch.delenv(surfaces.SERVE_LABELLED_ENV, raising=False)
-    else:
-        monkeypatch.setenv(surfaces.SERVE_LABELLED_ENV, value)
-    surface_admin.main(["--db-url", db_url, "labels"])
-    out = capsys.readouterr().out
-    assert f"label rule (SYNAPSE_SERVE_LABELLED) in this process: {state}" in out
-
-
 # ---------------------------------------------------------------------------
-# Serving. One corpus, read with the switch off and on.
+# Serving. One corpus, read by each kind of credential.
 # ---------------------------------------------------------------------------
 
 
@@ -297,63 +274,7 @@ def _read(db_url, corpus, st) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in served.items()}
 
 
-_IN_WORK = ["pending", "personal", "safe"]
-
-
-def test_off_a_work_safe_credential_is_served_as_a_restricted_surface_always_was(
-    corpus, db_url, off, conn
-):
-    """The labels exist and are ignored: project allowlist, own uploads, the work-safe
-    notes tier, provenance-proven facts with the 066 label."""
-    got = _read(db_url, corpus, _SCOPED)
-    episodes = sorted([*_IN_WORK, "own-pending"])
-    assert got["recall"] == got["full_turns"] == got["fetch"] == episodes
-    assert got["banner"] == ["4"]
-    assert got["timeline"] == sorted([*_IN_WORK, "own-pending"])
-    assert got["preferences"] == _IN_WORK
-    # Notes: the tier alone, whatever the project.
-    assert got["notes"] == ["global-safe", "other-safe", "safe"]
-    assert got["board_notes"] == ["global-safe", "safe"]
-    # Facts: provenance inside the allowlist AND (work-safe OR unlabelled before the
-    # cutover). The corpus's unlabelled fact is newer than the cutover stamp.
-    assert got["facts"] == ["safe"]
-
-
-def test_off_the_labels_change_nothing_at_all(corpus, db_url, off, conn):
-    """Same corpus, every episode/event/preference label wiped: the serve is identical.
-    This is the check that the old path does not read the new columns."""
-    before = _read(db_url, corpus, _SCOPED)
-    for table in ("episodes", "timeline_events", "preferences"):
-        conn.execute(
-            f"UPDATE {table} SET audience = NULL, label_version = NULL, label_model = NULL"
-        )
-    assert _read(db_url, corpus, _SCOPED) == before
-    for table in ("episodes", "timeline_events", "preferences"):
-        conn.execute(f"UPDATE {table} SET audience = 'personal'")
-    assert _read(db_url, corpus, _SCOPED) == before
-
-
-def test_off_serving_does_not_need_schema_072(corpus, db_url, off):
-    """Image first, 072 later: with the switch off no statement names the label columns."""
-    tx = psycopg.connect(db_url, autocommit=False)
-    try:
-        for table in ("episodes", "timeline_events", "preferences"):
-            for col in ("audience", "label_version", "label_model"):
-                tx.execute(f"ALTER TABLE {table} DROP COLUMN {col} CASCADE")
-        for allowed, own in ((_SCOPED.project_filter, "dev-scoped"), (None, None)):
-            scope = surfaces.episode_scope_sql(allowed, own)
-            where, params = scope if scope else ("TRUE", [])
-            n = tx.execute(f"SELECT count(*) FROM episodes WHERE {where}", params).fetchone()[0]
-            m = tx.execute(
-                f"SELECT count(*) FROM timeline_events WHERE {where}", params
-            ).fetchone()[0]
-            assert (n, m) == ((4, 4) if allowed is not None else (7, 6))
-    finally:
-        tx.rollback()
-        tx.close()
-
-
-def test_on_a_scoped_credential_is_served_labelled_items_of_its_projects_only(corpus, db_url, on):
+def test_on_a_scoped_credential_is_served_labelled_items_of_its_projects_only(corpus, db_url):
     got = _read(db_url, corpus, _SCOPED)
     # Its own upload stays readable though unlabelled and outside the scope.
     assert got["recall"] == got["full_turns"] == got["fetch"] == ["own-pending", "safe"]
@@ -366,7 +287,7 @@ def test_on_a_scoped_credential_is_served_labelled_items_of_its_projects_only(co
     assert got["facts"] == ["safe"]
 
 
-def test_on_every_project_is_the_label_alone(corpus, db_url, on):
+def test_on_every_project_is_the_label_alone(corpus, db_url):
     got = _read(db_url, corpus, _EVERY)
     safe = ["noproj-safe", "other-safe", "safe"]
     assert got["recall"] == got["full_turns"] == got["fetch"] == safe
@@ -377,24 +298,19 @@ def test_on_every_project_is_the_label_alone(corpus, db_url, on):
 
 
 @pytest.mark.parametrize("st", [_EMPTY, UNKNOWN_SURFACE], ids=["empty-scope", "unknown"])
-def test_on_an_empty_scope_is_served_nothing(corpus, db_url, on, st):
+def test_on_an_empty_scope_is_served_nothing(corpus, db_url, st):
     got = _read(db_url, corpus, st)
     assert all(v in ([], ["0"]) for v in got.values()), got
 
 
-@pytest.mark.parametrize("switch", ["off", "on"])
-def test_full_trust_is_served_everything_either_way(corpus, db_url, monkeypatch, switch):
-    if switch == "on":
-        monkeypatch.setenv(surfaces.SERVE_LABELLED_ENV, "1")
-    else:
-        monkeypatch.delenv(surfaces.SERVE_LABELLED_ENV, raising=False)
+def test_full_trust_is_served_everything(corpus, db_url):
     got = _read(db_url, corpus, FULL_TRUST)
     assert len(got["recall"]) == len(got["fetch"]) == 7 and got["banner"] == ["7"]
     assert len(got["timeline"]) == 6 and len(got["preferences"]) == 5
     assert len(got["notes"]) == 4 and len(got["facts"]) == 5
 
 
-def test_on_a_fetched_session_shows_only_its_labelled_turns(clean, db_url, on):
+def test_on_a_fetched_session_shows_only_its_labelled_turns(clean, db_url):
     sid = f"lr-{uuid.uuid4().hex[:8]}"
     add_episode(clean, WORK, "turn one safe", "work-safe", session_id=sid, seq=1)
     add_episode(clean, WORK, "turn two personal", "personal", session_id=sid, seq=2)
@@ -406,7 +322,7 @@ def test_on_a_fetched_session_shows_only_its_labelled_turns(clean, db_url, on):
     assert "error" in _engine(db_url).fetch_session(hidden, trust=_SCOPED)
 
 
-def test_on_the_session_start_routes_follow_the_bearer(clean, db_url, on):
+def test_on_the_session_start_routes_follow_the_bearer(clean, db_url):
     """/timeline/recent and /preferences/top through HTTP, scoped by a real device row."""
     from fastmcp import FastMCP
     from starlette.testclient import TestClient
@@ -435,8 +351,8 @@ def test_on_the_session_start_routes_follow_the_bearer(clean, db_url, on):
     assert [i["pref"] for i in pr.json()["items"]] == ["safe pref"]
 
 
-def test_on_without_schema_072_the_reads_fail_closed(corpus, db_url, on):
-    """The switch turned on too early: a statement that names a missing column raises,
+def test_on_without_schema_072_the_reads_fail_closed(corpus, db_url):
+    """The image deployed before schema 072: a statement that names a missing column raises,
     and nothing is served in its place."""
     tx = psycopg.connect(db_url, autocommit=False)
     try:
@@ -449,7 +365,7 @@ def test_on_without_schema_072_the_reads_fail_closed(corpus, db_url, on):
         tx.close()
 
 
-def test_a_scoped_work_safe_credential_is_served_no_personal_item_on_any_path(clean, db_url, on):
+def test_a_scoped_work_safe_credential_is_served_no_personal_item_on_any_path(clean, db_url):
     """The leak test. One project in scope; personal material sits INSIDE that project
     (a memory search quoted in a work turn, a preference, an event, a fact, a note) and
     in other projects. Every one is labelled personal or not labelled. Nothing that

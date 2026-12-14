@@ -554,6 +554,7 @@ def test_restricted_recall_scopes_the_supersession_extras(kg, db_url):
     the other comes from a personal turn."""
     w = _ep(kg, WORK)
     kg.execute("UPDATE episodes SET content = 'widget design review' WHERE id = %s", (w,))
+    kg.execute("UPDATE episodes SET audience = 'work-safe' WHERE id = %s", (w,))
     p = _ep(kg, PERSONAL)
     inv = "2026-02-01T00:00:00+00:00"
     _fact(kg, "succ-work", "the current work answer", f"[{w}]", emb=None, src="a1")

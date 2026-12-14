@@ -150,8 +150,8 @@ def clean(conn):
 
 def _episode(conn, project, content, surface_id=None, session_id=None):
     return conn.execute(
-        "INSERT INTO episodes (session_id, sequence, project, content, surface_id) "
-        "VALUES (%s, 1, %s, %s, %s) RETURNING id",
+        "INSERT INTO episodes (session_id, sequence, project, content, surface_id, audience) "
+        "VALUES (%s, 1, %s, %s, %s, 'work-safe') RETURNING id",
         (session_id or f"own-{uuid.uuid4().hex[:8]}", project, content, surface_id),
     ).fetchone()[0]
 
@@ -577,8 +577,8 @@ def pre057(clean, conn, db_url):
 
 def _pre057_episode(conn, schema, project, content, session_id=None):
     return conn.execute(
-        f"INSERT INTO {schema}.episodes (session_id, sequence, project, content) "
-        "VALUES (%s, 1, %s, %s) RETURNING id",
+        f"INSERT INTO {schema}.episodes (session_id, sequence, project, content, audience) "
+        "VALUES (%s, 1, %s, %s, 'work-safe') RETURNING id",
         (session_id or f"pre-{uuid.uuid4().hex[:8]}", project, content),
     ).fetchone()[0]
 
@@ -765,6 +765,9 @@ def route_corpus(clean, db_url):
             )
     finally:
         db.close()
+    # Labelled, so the project scope and the device stamp are what these tests vary.
+    clean.execute("UPDATE timeline_events SET audience = 'work-safe'")
+    clean.execute("UPDATE preferences SET audience = 'work-safe'")
     return {k: {"Authorization": f"Bearer {t}"} for k, t in toks.items()}
 
 

@@ -84,6 +84,7 @@ def _note(db_url, hook, *, audience="personal", type="user", project=None, embed
             embed_model="test" if embedding is not None else None,
             source_ref=None,
             audience=audience,
+            audience_source="explicit",  # a stated audience is served without a verdict
         )
     finally:
         db.close()
@@ -91,8 +92,8 @@ def _note(db_url, hook, *, audience="personal", type="user", project=None, embed
 
 def _episode(conn, project, content="a turn about the thing"):
     return conn.execute(
-        "INSERT INTO episodes (session_id, sequence, project, content) "
-        "VALUES (%s, 1, %s, %s) RETURNING id",
+        "INSERT INTO episodes (session_id, sequence, project, content, audience) "
+        "VALUES (%s, 1, %s, %s, 'work-safe') RETURNING id",
         (f"aud-{uuid.uuid4().hex[:8]}", project, content),
     ).fetchone()[0]
 
@@ -379,7 +380,7 @@ def test_recall_records_the_trust_regime_in_telemetry(clean, db_url, monkeypatch
     r = _engine(db_url, monkeypatch)
     r._record_metrics = rows.append
     r.recall("q", surface=sid)
-    assert rows[0]["served_ids"]["trust"] == "restricted"
+    assert rows[0]["served_ids"]["trust"] == "work-safe"
 
 
 def test_restricted_recall_full_turns_filters_episodes(clean, db_url, monkeypatch):
@@ -412,11 +413,12 @@ def test_fetch_cannot_bypass_the_episode_allowlist(clean, db_url):
 
 
 def test_fetch_cannot_bypass_the_note_audience(clean, db_url):
-    work = _note(db_url, "User prefers tabs", audience="work-safe")
-    private = _note(db_url, "User keeps a personal journal", audience="personal")
+    work = _note(db_url, "User prefers tabs", audience="work-safe", project="alpha")
+    private = _note(db_url, "User keeps a personal journal", audience="personal", project="alpha")
+    elsewhere = _note(db_url, "Gamma uses spaces", audience="work-safe", project="gamma")
     sid = register_restricted(clean, ["alpha"])
 
-    out = Recall(db_url, "").fetch([f"n:{work}", f"n:{private}"], surface=sid)
+    out = Recall(db_url, "").fetch([f"n:{work}", f"n:{private}", f"n:{elsewhere}"], surface=sid)
     assert [n["id"] for n in out["notes"]] == [f"n:{work}"]
 
     full = register_full(clean)
@@ -472,12 +474,11 @@ def test_derive_audience_precedence(clean, db_url):
             derive_audience(db, explicit=None, caller_restricted=True, project="unrelated")
             == "work-safe"
         )
-        # 3. the project rule.
+        # 3. the fail-closed default. A project in some work-safe scope does not decide.
         assert (
             derive_audience(db, explicit=None, caller_restricted=False, project="alpha")
-            == "work-safe"
+            == "personal"
         )
-        # 4. the fail-closed default.
         assert (
             derive_audience(db, explicit=None, caller_restricted=False, project="beta")
             == "personal"
@@ -561,10 +562,11 @@ def test_remember_from_an_unknown_surface_does_not_default_work_safe(remember_en
     assert out["audience"] == "personal"
 
 
-def test_remember_derives_work_safe_from_the_project_rule(remember_env):
+def test_remember_does_not_derive_an_audience_from_the_project(remember_env):
+    """A credential's scope decides what it reads, never what a note is labelled."""
     register_restricted(remember_env, ["alpha"], "work-host")
     out = _remember(hook="Alpha runs on Postgres", body="B.", project="alpha")
-    assert out["audience"] == "work-safe"
+    assert out["audience"] == "personal"
     other = _remember(hook="Gamma runs on SQLite", body="B.", project="gamma")
     assert other["audience"] == "personal"
 

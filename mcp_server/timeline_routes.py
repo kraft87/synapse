@@ -161,8 +161,8 @@ def _recent_events(
     """Pure time-window read (no embeddings): the session-start milestones feed.
 
     ``allowed_projects`` (schema 053) is the board's filter for a work-safe credential:
-    ``project = ANY(...)``, which excludes NULL-project events by construction. Under
-    the label rule (``surfaces.serve_labelled``) the event must also carry the
+    ``project = ANY(...)``, which excludes NULL-project events by construction. The
+    event must also carry the
     ``work-safe`` label of schema 072, and the ``*`` scope drops the project test; the
     predicate is ``surfaces.episode_scope_sql``, the same one episodes use. `domain`
     (038) is a different axis and is not read here.

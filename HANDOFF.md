@@ -11,6 +11,45 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-14 — trust: the label rule is always on, `SYNAPSE_SERVE_LABELLED` is removed
+
+**What changed**
+
+- **No switch.** A work-safe credential is always served by the label rule: an item is
+  served iff it is labelled `work-safe` AND its project is in the credential's scope
+  (`allowed_projects`, or `*` for every project), own uploads excepted. The setting is
+  no longer read; a leftover value does nothing.
+- **A reply to a work-safe credential says `work-safe`.** A caller with no credential
+  still gets `restricted`.
+- **A note's project never decides its audience.** An unstated audience from a
+  full-trust machine is stored `personal` and the note is served by the classifier's
+  verdict on its text.
+- **A mint or enroll without stated projects gets an empty scope.** Nothing is inherited
+  from other work-safe devices.
+
+**What to do**
+
+1. Before the image deploys: `synapse-admin labels` must show nothing pending (schema
+   072 to 074 applied, backfill done). An unlabelled item is not served.
+2. Give every work-safe credential a scope. One with an empty `allowed_projects` reads
+   only its own uploads. `*` is every project.
+3. Remove `SYNAPSE_SERVE_LABELLED` from environment files. It is ignored.
+
+**Proven**
+
+- The full test suite passes against a scratch Postgres at schema 074. No setting brings
+  the old serve back (test).
+
+**Still open**
+
+- The scope functions still hold the pre-072 branch for a plain list
+  (`surfaces.episode_scope_sql`, `note_scope_sql`, `kg_pg.scope_predicate`, the
+  preferences read). No serving path reaches it: `SurfaceTrust` always hands out the
+  typed values. Removing it, and the two marker types with it, is a separate change.
+- The client's device-admin help (`plugin/commands/synapse-devices.md`,
+  `plugin/scripts/device_admin.py`, `plugin/scripts/config.py`) still says an unstated
+  scope is inherited.
+
 ## 2026-12-11 — agy: Antigravity harness on the client core (plugin 0.25.0)
 
 **What changed**

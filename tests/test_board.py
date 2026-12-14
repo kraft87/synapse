@@ -67,16 +67,17 @@ def _note(db, *, type="user", hook="User prefers X", project=None):
 
 def _episode(conn, session, seq, project, days_ago=0):
     conn.execute(
-        "INSERT INTO episodes (session_id, sequence, project, content, created_at) "
-        "VALUES (%s, %s, %s, %s, now() - make_interval(days => %s))",
+        "INSERT INTO episodes (session_id, sequence, project, content, created_at, audience) "
+        "VALUES (%s, %s, %s, %s, now() - make_interval(days => %s), 'work-safe')",
         (session, seq, project, f"turn {seq}", days_ago),
     )
 
 
 def _event(conn, fact, *, salience=2, days_ago=1, project="alpha", ref="tb:0"):
     conn.execute(
-        "INSERT INTO timeline_events (t_valid, fact, source, source_ref, project, salience) "
-        "VALUES (now() - make_interval(days => %s), %s, 'test', %s, %s, %s)",
+        "INSERT INTO timeline_events "
+        "(t_valid, fact, source, source_ref, project, salience, audience) "
+        "VALUES (now() - make_interval(days => %s), %s, 'test', %s, %s, %s, 'work-safe')",
         (days_ago, fact, ref, project, salience),
     )
 
@@ -121,7 +122,7 @@ def test_banner_has_no_owner_hint_without_a_name_or_on_a_restricted_surface(
     assert "third person" not in _board(db_url, None)["text"]
     monkeypatch.setenv("SYNAPSE_OWNER_NAME", "Sam")
     restricted = build_board(db_url, None, register_restricted(conn, ["alpha"]))
-    assert restricted["trust"] == "restricted"
+    assert restricted["trust"] == "work-safe"
     assert "Sam" not in restricted["text"]
 
 
@@ -566,7 +567,8 @@ def _audience_fixture(conn, db_url):
     beta_note = _note(db, type="project", hook="Beta is a side project", project="beta")
     db.close()
     conn.execute(
-        "UPDATE notes SET audience = 'work-safe' WHERE id = ANY(%s)", ([work_note, alpha_note],)
+        "UPDATE notes SET audience = 'work-safe', audience_source = 'explicit' WHERE id = ANY(%s)",
+        ([work_note, alpha_note],),
     )
     _episode(conn, "s-alpha", 1, "alpha")
     _episode(conn, "s-beta", 1, "beta")
@@ -589,10 +591,14 @@ def test_restricted_board_filters_notes_digest_and_banner(conn, db_url):
     out = build_board(db_url, "alpha", sid)
     text = out["text"]
 
-    assert out["trust"] == "restricted"
-    # Notes: work-safe only, whatever their type or project.
-    assert "User prefers tabs over spaces" in text
+    assert out["trust"] == "work-safe"
+    # Notes: work-safe AND in the credential's scope. A note with no project is in no
+    # listed scope; only the every-project scope reads it.
+    assert "User prefers tabs over spaces" not in text
     assert "Alpha runs on Postgres" in text
+    every = build_board(db_url, "alpha", register_restricted(conn, ["*"], "every-host"))
+    assert "User prefers tabs over spaces" in every["text"]
+    assert "User keeps a personal journal" not in every["text"]
     assert "User keeps a personal journal" not in text
     assert ids["personal"] not in out["note_ids"]
     # Digest: allowlisted projects only, and NULL-project events are excluded — an
@@ -619,16 +625,15 @@ def test_full_trust_board_is_unfiltered(conn, db_url):
 def test_unknown_surface_is_restricted_with_empty_allowlist(conn, db_url):
     """No surfaces row means restricted with an EMPTY allowlist.
 
-    Concretely: work-safe notes still serve (that tier is defined as content safe to
-    leave a trusted host), but nothing project-scoped does — no episodes in the banner,
-    no timeline digest, no project notes. A request naming no surface at all is treated
+    Concretely: nothing is served — no notes, no episodes in the banner, no timeline
+    digest. A request naming no surface at all is treated
     identically; there is no "unauthenticated means trusted" path."""
     ids = _audience_fixture(conn, db_url)
     for surface in ("never-registered-host", None):
         out = build_board(db_url, "alpha", surface)
         assert out["trust"] == "restricted", surface
         assert ids["personal"] not in out["note_ids"], surface
-        assert "User prefers tabs over spaces" in out["text"], surface
+        assert out["note_ids"] == [], surface
         # Empty allowlist: project = ANY('{}') matches nothing, NULL project included.
         assert "Alpha shipped a release" not in out["text"], surface
         assert "0 episodes across 0 projects" in out["text"], surface
@@ -672,7 +677,7 @@ def test_route_enforces_the_resolved_verdict_not_the_surface_param(conn, db_url)
         body = client.get(f"/context?project=alpha&surface={full}", headers=h).json()
         assert body["trust"] == "restricted"
         assert "User keeps a personal journal" not in body["text"]
-        assert "User prefers tabs over spaces" in body["text"]
+        assert "Alpha runs on Postgres" in body["text"]
         assert "Alpha shipped a release" in body["text"]  # its OWN allowlist still serves
 
 
@@ -817,11 +822,11 @@ def test_restricted_board_shares_the_quotas(conn, db_url):
     hides its work-safe user notes."""
     _wipe(conn)
     ids = _flood(conn, db_url, feedback=60, user=12, project=0, reference=30)
-    conn.execute("UPDATE notes SET audience = 'work-safe'")
-    sid = register_restricted(conn, ["alpha"])
+    conn.execute("UPDATE notes SET audience = 'work-safe', audience_source = 'explicit'")
+    sid = register_restricted(conn, ["*"])
     out = build_board(db_url, None, sid)
     shown = _types_shown(conn, out)
-    assert out["trust"] == "restricted" and out["overflow"] > 0
+    assert out["trust"] == "work-safe" and out["overflow"] > 0
     assert shown["user"] > 0 and shown["reference"] > 0 and shown["feedback"] > shown["user"]
     assert len(out["text"]) // 4 <= 2000
     assert set(out["note_ids"]) <= {i for g in ids.values() for i in g}

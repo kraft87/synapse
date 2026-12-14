@@ -11,7 +11,7 @@ each gets a section below:
     matches exactly.
   * ``resolve_caller`` applies it to restricted verdicts only, and the serving paths
     (fetch, recall, the board) then serve every casing and nothing else.
-  * ``derive_audience`` and ``/skills/list`` compare project names case-insensitively;
+  * ``/skills/list`` compares project names case-insensitively;
     ``_evidence_scope`` folds case and counts a path-shaped label as its folder.
   * ``/ingest`` stores a label, never a path: the body's ``project`` is cleaned, and
     without a usable one the parser labels from a Windows or POSIX cwd alike.
@@ -36,12 +36,9 @@ from psycopg.types.json import Json
 
 from ingestion import surfaces
 from ingestion.surfaces import (
-    DEFAULT_AUDIENCE,
     PROJECT_INDEX_PROBE,
-    RESTRICTED_AUDIENCE,
     UNKNOWN_SURFACE,
     SurfaceTrust,
-    derive_audience,
     expand_allowlist,
     lookup_surface,
     resolve_caller,
@@ -216,31 +213,6 @@ def test_with_case_variants_touches_restricted_allowlists_only(key):
     )
 
 
-class _UnionDb:
-    def __init__(self, projects) -> None:
-        self.projects = list(projects)
-
-    def restricted_surface_projects(self):
-        return self.projects
-
-
-@pytest.mark.parametrize(
-    "union,project,expected",
-    [
-        ({"alpha"}, "ALPHA", RESTRICTED_AUDIENCE),
-        ({"ALPHA"}, "alpha", RESTRICTED_AUDIENCE),
-        ({"Alpha"}, "Alpha", RESTRICTED_AUDIENCE),
-        ({"alpha"}, "Beta", DEFAULT_AUDIENCE),
-        ({"alpha"}, None, DEFAULT_AUDIENCE),
-        (set(), "alpha", DEFAULT_AUDIENCE),
-    ],
-)
-def test_derive_audience_compares_the_union_case_insensitively(union, project, expected):
-    db = _UnionDb(union)
-    got = derive_audience(db, explicit=None, caller_restricted=False, project=project)
-    assert got == expected
-
-
 # ---------------------------------------------------------------------------
 # Database-backed fixtures
 # ---------------------------------------------------------------------------
@@ -288,8 +260,9 @@ def ident(conn):
 
 def _episode(conn, project, content, *, session_id: str, cwd=None) -> int:
     return conn.execute(
-        "INSERT INTO episodes (session_id, sequence, project, platform, content, metadata) "
-        "VALUES (%s, 1, %s, 'claude_code', %s, %s) RETURNING id",
+        "INSERT INTO episodes "
+        "(session_id, sequence, project, platform, content, metadata, audience) "
+        "VALUES (%s, 1, %s, 'claude_code', %s, %s, 'work-safe') RETURNING id",
         (
             session_id,
             project,
@@ -459,24 +432,9 @@ def test_restricted_caller_is_served_every_casing_and_not_the_other_project(iden
     assert (n, n_projects) == (3, 3)
     assert set(names) == {ident.alpha, ident.lower, ident.upper}
     board = build_board(db_url, None, trust=st)
-    assert board["trust"] == "restricted"
+    assert board["trust"] == "work-safe"
     assert ident.beta not in board["text"]
     assert any(p in board["text"] for p in (ident.alpha, ident.lower, ident.upper))
-
-
-def test_derive_audience_against_the_real_union(ident, conn, db_url):
-    from ingestion.db import Database
-    from tests.helpers.surfaces import register_restricted
-
-    register_restricted(conn, [ident.lower], f"{ident.prefix}union")
-    db = Database(db_url)
-    try:
-        kw = dict(explicit=None, caller_restricted=False)
-        assert derive_audience(db, project=ident.upper, **kw) == RESTRICTED_AUDIENCE
-        assert derive_audience(db, project=ident.alpha, **kw) == RESTRICTED_AUDIENCE
-        assert derive_audience(db, project=ident.beta, **kw) == DEFAULT_AUDIENCE
-    finally:
-        db.close()
 
 
 # ---------------------------------------------------------------------------

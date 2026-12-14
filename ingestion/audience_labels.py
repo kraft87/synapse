@@ -1,8 +1,8 @@
 """Label coverage and the backfill loop, for every kind of item that carries an audience.
 
-The label rule (``ingestion.surfaces.serve_labelled``) serves a work-safe credential only
-what is labelled ``work-safe``, so an unlabelled item is invisible to it. Before the rule
-is turned on, the store has to be labelled: :func:`coverage` says how far that is
+The label rule serves a work-safe credential only
+what is labelled ``work-safe``, so an unlabelled item is invisible to it. An existing
+store has to be labelled first: :func:`coverage` says how far that is
 (counts by label, and how many rows are still pending), and :func:`run` is the poller's
 labelling stages in a loop, for working through an existing store faster than the
 maintenance cycle does. ``synapse-admin labels`` prints the first and ``--run`` does the

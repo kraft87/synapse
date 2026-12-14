@@ -140,9 +140,8 @@ def register(
     def _projects(body: dict[str, Any]) -> list[str] | None | JSONResponse:
         """The allowlist the caller stated, or None for "unstated".
 
-        The distinction is load-bearing: unstated lets a restricted surface inherit the
-        scope other restricted surfaces already have, while an explicit ``[]`` narrows
-        it to nothing. An operator has to be able to say "no projects" and mean it.
+        Both are an empty scope for a work-safe surface: nothing is inherited from other
+        devices.
         """
         if body.get("allowed_projects") is None:
             return None

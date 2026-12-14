@@ -3,10 +3,10 @@
 * **Schema.** Four columns on ``notes``; rewriting the hook or the body clears the
   verdict; ``notes_history`` records whether an old audience was stated.
 * **The labeller** classifies hook and body of every live note whose audience was not
-  stated, and changes nothing a caller is served with the label rule off.
-* **Serving.** Off: the stored audience decides, as it always did. On: a stated
-  audience decides, otherwise the verdict does, and no verdict is no serve.
-* **Writing.** On, a work-safe credential's ``remember`` is reconciled only against
+  stated.
+* **Serving.** A stated audience decides, otherwise the verdict does, and no verdict
+  is no serve.
+* **Writing.** A work-safe credential's ``remember`` is reconciled only against
   the notes it could be served. A new credential with no stated projects gets none.
 """
 
@@ -30,7 +30,7 @@ except Exception:  # pragma: no cover - environment dependent
     pytest.skip("no test DB reachable", allow_module_level=True)
 
 import ingestion.notes as notes_mod  # noqa: E402
-from ingestion import audience_labels, schema_check, surfaces  # noqa: E402
+from ingestion import audience_labels, schema_check  # noqa: E402
 from ingestion import episode_audience as ea  # noqa: E402
 from ingestion import fact_audience as fa  # noqa: E402
 from ingestion import note_audience as na  # noqa: E402
@@ -88,16 +88,6 @@ def judge(monkeypatch):
     j = Judge()
     monkeypatch.setattr(fa, "structured_call", j)
     return j
-
-
-@pytest.fixture()
-def off(monkeypatch):
-    monkeypatch.delenv(surfaces.SERVE_LABELLED_ENV, raising=False)
-
-
-@pytest.fixture()
-def on(monkeypatch):
-    monkeypatch.setenv(surfaces.SERVE_LABELLED_ENV, "1")
 
 
 def _connect(db_url):
@@ -315,23 +305,7 @@ def _served(db_url, ids, st, project=WORK):
     return by_id
 
 
-def test_off_the_stored_audience_decides_and_the_verdict_is_not_read(clean, db_url, off):
-    ids = _seed_states(clean)
-    assert _served(db_url, ids, _SCOPED) == _STORED_SAFE
-    assert _served(db_url, ids, _FULL) == sorted(_STATES)
-    # The statements do not name a 074 column, so the image can run before the file.
-    tx = psycopg.connect(db_url, row_factory=psycopg.rows.dict_row)
-    try:
-        for col in ("content_audience", "label_version", "label_model", "audience_source"):
-            tx.execute(f"ALTER TABLE notes DROP COLUMN {col} CASCADE")
-        board = select_board_notes(tx, "default", WORK, _SCOPED.audience_filter)
-        assert sorted(n["hook"] for n in board) == _STORED_SAFE
-    finally:
-        tx.rollback()
-        tx.close()
-
-
-def test_on_a_stated_audience_decides_and_otherwise_the_text_does(clean, db_url, on):
+def test_on_a_stated_audience_decides_and_otherwise_the_text_does(clean, db_url):
     ids = _seed_states(clean)
     assert _served(db_url, ids, _SCOPED) == [
         "agree",
@@ -352,7 +326,7 @@ def test_on_a_stated_audience_decides_and_otherwise_the_text_does(clean, db_url,
     assert len(_served(db_url, ids, _EVERY, OTHER)) == 4
 
 
-def test_on_before_074_no_note_is_served_in_place_of_the_rule(clean, db_url, on):
+def test_on_before_074_no_note_is_served_in_place_of_the_rule(clean, db_url):
     _seed_states(clean)
     tx = psycopg.connect(db_url, row_factory=psycopg.rows.dict_row)
     try:
@@ -365,7 +339,7 @@ def test_on_before_074_no_note_is_served_in_place_of_the_rule(clean, db_url, on)
 
 
 def test_on_a_note_from_a_full_trust_machine_is_served_once_its_text_is_classified(
-    reader, db_url, on, judge
+    reader, db_url, judge
 ):
     """The work board keeps gaining notes: nothing about the writer decides the label."""
     db = Database(db_url)
@@ -462,9 +436,7 @@ def _live(conn):
     )
 
 
-def test_on_a_write_never_touches_a_note_the_credential_could_not_be_served(
-    clean, db_url, on, confirm
-):
+def test_on_a_write_never_touches_a_note_the_credential_could_not_be_served(clean, db_url, confirm):
     db = Database(db_url)
     try:
         _stored(db, "other project", OTHER, "work-safe", "work-safe")
@@ -490,7 +462,7 @@ def test_on_a_write_never_touches_a_note_the_credential_could_not_be_served(
     )
 
 
-def test_on_a_write_still_reconciles_against_a_note_in_its_scope(clean, db_url, on, confirm):
+def test_on_a_write_still_reconciles_against_a_note_in_its_scope(clean, db_url, confirm):
     db = Database(db_url)
     try:
         # Stored personal by the project rule, but the text is work-safe: served, so it
@@ -505,22 +477,8 @@ def test_on_a_write_still_reconciles_against_a_note_in_its_scope(clean, db_url, 
     assert note_label(clean, res["note_id"]) == (None, None, None, "derived")
 
 
-def test_off_a_write_is_reconciled_against_the_work_safe_tier_as_before(
-    clean, db_url, off, confirm
-):
-    db = Database(db_url)
-    try:
-        old = _stored(db, "other project", OTHER, "work-safe", "personal")
-        _stored(db, "personal tier", WORK, "personal", "work-safe")
-        res = _remember(db, _SCOPED)
-    finally:
-        db.close()
-    assert res["outcome"] == "superseded" and res["prev_id"] == old
-    assert _live(clean) == ["personal tier", "the new statement"]
-
-
 def test_a_stated_audience_is_recorded_and_a_restatement_with_one_makes_it_stated(
-    clean, db_url, off, monkeypatch
+    clean, db_url, monkeypatch
 ):
     monkeypatch.setattr(notes_mod, "parse_with_retry", lambda *a, **k: "same")
     db = Database(db_url)
@@ -562,13 +520,8 @@ def test_a_stated_audience_is_recorded_and_a_restatement_with_one_makes_it_state
 # ---------------------------------------------------------------------------
 
 
-def test_on_an_unstated_scope_is_empty_and_off_it_is_inherited(clean, db_url, monkeypatch):
+def test_an_unstated_scope_is_empty(clean, db_url):
     register_device(clean, "tok-1", trust="work-safe", projects=[WORK], surface_id="one")
-    monkeypatch.delenv(surfaces.SERVE_LABELLED_ENV, raising=False)
-    assert mint_surface(db_url, "second laptop", None, None)["surface"]["allowed_projects"] == [
-        WORK
-    ]
-    monkeypatch.setenv(surfaces.SERVE_LABELLED_ENV, "1")
     made = mint_surface(db_url, "harness", None, None)["surface"]
     assert made["trust"] == "work-safe" and made["allowed_projects"] == []
     stated = mint_surface(db_url, "harness two", "work-safe", [OTHER])["surface"]
@@ -594,7 +547,7 @@ def _write(db, slot, hook, **kw):
     )["note_id"]
 
 
-def test_only_a_full_trust_caller_can_state_that_a_note_is_work_safe(reader, db_url, on, judge):
+def test_only_a_full_trust_caller_can_state_that_a_note_is_work_safe(reader, db_url, judge):
     db = Database(db_url)
     try:
         scope = _SCOPED.audience_filter
@@ -623,7 +576,7 @@ def test_only_a_full_trust_caller_can_state_that_a_note_is_work_safe(reader, db_
 
 
 def test_a_limited_callers_rewrite_of_a_stated_note_waits_for_the_classifier(
-    reader, db_url, on, judge, monkeypatch
+    reader, db_url, judge, monkeypatch
 ):
     monkeypatch.setattr(notes_mod, "parse_with_retry", lambda *a, **k: "same")
     db = Database(db_url)
