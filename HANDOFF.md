@@ -11,6 +11,42 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-22 — import: claude.ai and ChatGPT exports from the CLI (plugin 0.26.0)
+
+**What changed**
+
+- **`synapse import claude-ai PATH` and `synapse import chatgpt PATH`.** They import the
+  conversations of a vendor's data export from any machine with the client. PATH is the
+  zip as downloaded, the folder it was extracted to, or the conversations file. Before
+  this, an export went in only through a backfill run on the server box.
+- **Two `/ingest` formats, `claude_ai` and `chatgpt`.** Each record is one conversation
+  as exported, whole. The server cuts it with the parser its backfill uses, so an import
+  and a backfill of the same export store the same turns under the same span ids.
+- **Same prompts as the other imports.** An optional date range by each conversation's
+  last activity, a summary, a confirmation; `--dry-run` and `--yes`.
+- Only the conversations are read. The projects, memories, users and attached files of
+  an export are not imported, and a ChatGPT temporary chat is not sent.
+
+**What to do**
+
+1. Let the server image deploy first. A server from before this change answers the new
+   formats with a 400; the command names that and imports nothing.
+2. Run `synapse update` on a machine that will import an export.
+
+**Proven**
+
+- Tests: the command against the backfills' own parsers stores the same span ids as
+  `ingestion.claude_ai_backfill` and `ingestion.openai_backfill`, and a re-run adds
+  nothing. The route sends each format to its parser.
+
+**Still open**
+
+- Not run against a live server or a real export yet: the tests use made-up exports.
+- A conversation is sent whole and is never cut. One very large conversation is one
+  large request, and a proxy with a body limit in front of the server may refuse it.
+- The server-side backfills have no date range (`--since-days`).
+- The turn count in the summary is an estimate made on the client.
+
 ## 2026-12-14 — trust: the label rule is always on, `SYNAPSE_SERVE_LABELLED` is removed
 
 **What changed**

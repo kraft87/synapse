@@ -128,6 +128,19 @@ Files ship full-length in turn-aligned batches (`--batch-size`, default 500 reco
 POST). Safe to Ctrl-C and re-run: the server dedups turns by `span_id`, so a re-run resumes
 where it left off, and one bad file never stops the rest.
 
+History from claude.ai or ChatGPT is imported from the vendor's data export: the zip as
+downloaded, the folder it was extracted to, or the conversations file.
+
+```
+synapse import claude-ai PATH     # --dry-run lists what it would send; --yes skips the prompts
+synapse import chatgpt PATH
+```
+
+Only the conversations are read: the projects, memories, users and attached files of an
+export are not imported, and a ChatGPT temporary chat is not sent. The same date range,
+summary and confirmation apply, and a re-run adds nothing
+([docs/install.md](../docs/install.md#6-import-your-existing-history)).
+
 Cursor history is importable too, but only as a server-side dev path for now
 (`python -m ingestion.cursor_sqlite_backfill` on the Synapse host).
 
@@ -184,6 +197,8 @@ CLI (`synapse …` from any terminal once the client is installed; `!` prefix in
   (below).
 - **`synapse import`** / **`! synapse-import`** — backfill your existing history (step 4).
   `synapse import hermes` does the same for past Hermes sessions ([Hermes](#hermes)).
+  `synapse import claude-ai PATH` and `synapse import chatgpt PATH` import the
+  conversations of a claude.ai or ChatGPT data export (step 4).
 - **`synapse private on|off|status <session-id>`** — private mode (below).
 
 ## Retiring a skill

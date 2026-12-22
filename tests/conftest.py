@@ -50,6 +50,7 @@ _DB_FILES = {
     "test_backfill_web_chunks.py",
     "test_web_documents_db.py",
     "test_ingest_research_brief_db.py",
+    "test_export_ingest_db.py",
     "test_contradiction.py",
     "test_extractor.py",
     "test_extraction_twins_db.py",
