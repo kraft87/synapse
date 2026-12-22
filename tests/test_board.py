@@ -2,8 +2,9 @@
 
 Covers the render contract (banner, grouping/order, line format, project scoping,
 superseded exclusion), the hard cap (line overflow drop order + token cap), the
-timeline section, the machine-token route gate, and kind='board' telemetry. Skips
-cleanly when no test DB is reachable (mirrors test_notes_store.py)."""
+sections the board no longer has (the timeline digest, the preferences block), the
+machine-token route gate, and kind='board' telemetry. Skips cleanly when no test DB is
+reachable (mirrors test_notes_store.py)."""
 
 from __future__ import annotations
 
@@ -327,25 +328,6 @@ def test_token_cap_on_long_hooks(conn, db_url):
     assert len(out["text"]) // 4 <= 2000
 
 
-def test_long_event_facts_clamped_and_feedback_survives(conn, db_url):
-    """Verbose timeline facts (POST /timeline/events accepts unbounded text) must not
-    bust the hard cap or evict curated notes: event lines are clamped at render, so
-    the fixed section stays bounded and the cap loop never drains feedback."""
-    _wipe(conn)
-    for i in range(5):
-        _event(conn, f"Event {i} " + "y" * 3000, salience=2, days_ago=1, ref=f"tb:long{i}")
-    db = Database(db_url)
-    _note(db, type="feedback", hook="Feedback must survive event floods")
-    db.close()
-    out = _board(db_url, None)
-    text = out["text"]
-    assert out["overflow"] == 0
-    assert "Feedback must survive event floods" in text
-    assert text.count("\n") + 1 <= 80 and len(text) // 4 <= 2000  # both caps hold
-    assert "y" * 250 not in text  # each event fact clamped, not served whole
-    assert all(len(ln) <= 250 for ln in text.splitlines())
-
-
 def test_cap_loop_keeps_notes_when_floor_over_cap(conn, db_url):
     """If the fixed portion alone busts the token cap (pathological project names in
     the banner), dropping notes cannot reach the cap — the loop must keep them all
@@ -383,7 +365,6 @@ def test_large_board_matches_old_cap_loop_in_few_renders(conn, db_url, monkeypat
             "UPDATE notes SET updated_at = now() - make_interval(hours => %s) WHERE id = %s",
             (age, nid),
         )
-    _event(conn, "Shipped the board", salience=2, days_ago=1, ref="tb:big")
 
     seen: dict[str, object] = {}
     real_fit, real_render = board._fit_notes, board._render
@@ -423,21 +404,30 @@ def test_overflow_line_separated_when_all_notes_dropped(conn, db_url):
 
 
 # ---------------------------------------------------------------------------
-# Timeline section
+# No timeline section (removed 2026-12-22)
 # ---------------------------------------------------------------------------
 
 
-def test_timeline_section_present_and_absent(conn, db_url):
+def test_timeline_events_are_not_on_the_board(conn, db_url):
+    """Events that the "Last 7 days" section used to show change nothing: the board is
+    the same text with and without them, for a full-trust and a restricted caller."""
     _wipe(conn)
-    _event(conn, "Shipped the board", salience=2, days_ago=1, ref="tb:1")
-    text = _board(db_url, None)["text"]
-    assert "## Last 7 days" in text
-    assert re.search(r"- \d{2}-\d{2} \(alpha\): Shipped the board.* \(t:\d+\)", text)
-
-    _wipe(conn)
-    _event(conn, "Routine tweak", salience=1, days_ago=1, ref="tb:2")  # below min_salience
-    _event(conn, "Old milestone", salience=2, days_ago=30, ref="tb:3")  # outside window
-    assert "## Last 7 days" not in _board(db_url, None)["text"]
+    _episode(conn, "s1", 1, "alpha")
+    db = Database(db_url)
+    _note(db, type="feedback", hook="User prefers the proper fix")
+    db.close()
+    work = register_restricted(conn, ["alpha"])
+    before = [_board(db_url, "alpha"), build_board(db_url, "alpha", work)]
+    for days_ago in (1, 2, 3):
+        _event(
+            conn, f"Shipped part {days_ago}", salience=4, days_ago=days_ago, ref=f"tb:{days_ago}"
+        )
+    after = [_board(db_url, "alpha"), build_board(db_url, "alpha", work)]
+    assert after == before
+    for out in after:
+        assert "## Last 7 days" not in out["text"] and "Shipped part" not in out["text"]
+        assert not re.search(r"\(t:\d+\)", out["text"])
+        assert "event_ids" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -480,9 +470,10 @@ def test_route_auth_and_project_param(conn, db_url):
         assert "Alpha project state" in r2.json()["text"]
 
 
-def test_route_serves_the_preferences_block_with_the_board_when_asked(conn, db_url):
-    """One request for a session start: the board and the preferences, both rendered
-    here. A client from before ``?parts=`` asks for neither by name and gets the board."""
+def test_route_answers_a_request_for_the_preferences_with_an_empty_block(conn, db_url):
+    """A client that still asks for the preferences gets the board unchanged and an
+    empty block, though the store holds a preference. The key is there, so the client
+    does not go to ``/preferences/top`` and render the block itself."""
     _wipe(conn)
     conn.execute("DELETE FROM preferences WHERE owner_id = %s", (_OWNER,))
     db = Database(db_url)
@@ -503,14 +494,9 @@ def test_route_serves_the_preferences_block_with_the_board_when_asked(conn, db_u
         both = client.get("/context?parts=board,preferences", headers=h).json()
         prefs = client.get("/context?parts=preferences", headers=h).json()
     assert "preferences" not in old and "User prefers the proper fix" in old["text"]
-    assert both["text"] == old["text"] and "note_ids" not in both
-    assert both["preferences"] == "[Synapse preferences]\n  - (rule) User wants short answers"
-    assert prefs == {"status": "ok", "trust": "full", "preferences": both["preferences"]}
-
-    # A caller the server cannot place is served no preference, as on /preferences/top.
-    with _client(db_url) as client:
-        unknown = client.get("/context?parts=board,preferences", headers=h).json()
-    assert unknown["trust"] == "restricted" and unknown["preferences"] == ""
+    assert both == {**old, "preferences": ""} and "note_ids" not in both
+    assert "User wants short answers" not in both["text"]
+    assert prefs == {"status": "ok", "trust": "full", "preferences": ""}
     conn.execute("DELETE FROM preferences WHERE owner_id = %s", (_OWNER,))
     _wipe(conn)
 
@@ -557,8 +543,8 @@ def test_record_board_metrics_is_fail_soft():
 
 
 def _audience_fixture(conn, db_url):
-    """Two projects, two audiences, a private note and a work note, plus timeline
-    events and episodes on both sides. Returns the ids the assertions key on."""
+    """Two projects, two audiences, a private note and a work note, plus episodes on
+    both sides. Returns the ids the assertions key on."""
     _wipe(conn)
     db = Database(db_url)
     personal_note = _note(db, type="user", hook="User keeps a personal journal")
@@ -572,10 +558,6 @@ def _audience_fixture(conn, db_url):
     )
     _episode(conn, "s-alpha", 1, "alpha")
     _episode(conn, "s-beta", 1, "beta")
-    # One day apiece: the board keeps a single event per day, so a shared day would hide two.
-    _event(conn, "Alpha shipped a release", project="alpha", days_ago=1, ref="aud:1")
-    _event(conn, "Beta got a new logo", project="beta", days_ago=2, ref="aud:2")
-    _event(conn, "Unlabeled milestone", project=None, days_ago=3, ref="aud:3")
     return {
         "personal": personal_note,
         "work": work_note,
@@ -584,7 +566,7 @@ def _audience_fixture(conn, db_url):
     }
 
 
-def test_restricted_board_filters_notes_digest_and_banner(conn, db_url):
+def test_restricted_board_filters_notes_and_banner(conn, db_url):
     """The whole enforcement surface of the board, in one restricted serve."""
     ids = _audience_fixture(conn, db_url)
     sid = register_restricted(conn, ["alpha"])
@@ -601,11 +583,6 @@ def test_restricted_board_filters_notes_digest_and_banner(conn, db_url):
     assert "User keeps a personal journal" not in every["text"]
     assert "User keeps a personal journal" not in text
     assert ids["personal"] not in out["note_ids"]
-    # Digest: allowlisted projects only, and NULL-project events are excluded — an
-    # unlabeled event has no provenance that could clear it.
-    assert "Alpha shipped a release" in text
-    assert "Beta got a new logo" not in text
-    assert "Unlabeled milestone" not in text
     # Banner: project names are themselves disclosure, so they follow the allowlist.
     assert "alpha" in text and "beta" not in text
     assert text.splitlines()[1].startswith("1 episodes across 1 projects")
@@ -618,16 +595,15 @@ def test_full_trust_board_is_unfiltered(conn, db_url):
     text = build_board(db_url, "alpha", sid)["text"]
     assert "User keeps a personal journal" in text
     assert "User prefers tabs over spaces" in text
-    assert "Beta got a new logo" in text
     assert "2 episodes across 2 projects" in text
 
 
 def test_unknown_surface_is_restricted_with_empty_allowlist(conn, db_url):
     """No surfaces row means restricted with an EMPTY allowlist.
 
-    Concretely: nothing is served — no notes, no episodes in the banner, no timeline
-    digest. A request naming no surface at all is treated
-    identically; there is no "unauthenticated means trusted" path."""
+    Concretely: nothing is served — no notes, no episodes in the banner. A request
+    naming no surface at all is treated identically; there is no "unauthenticated means
+    trusted" path."""
     ids = _audience_fixture(conn, db_url)
     for surface in ("never-registered-host", None):
         out = build_board(db_url, "alpha", surface)
@@ -635,7 +611,7 @@ def test_unknown_surface_is_restricted_with_empty_allowlist(conn, db_url):
         assert ids["personal"] not in out["note_ids"], surface
         assert out["note_ids"] == [], surface
         # Empty allowlist: project = ANY('{}') matches nothing, NULL project included.
-        assert "Alpha shipped a release" not in out["text"], surface
+        assert "Alpha runs on Postgres" not in out["text"], surface
         assert "0 episodes across 0 projects" in out["text"], surface
 
 
@@ -677,8 +653,7 @@ def test_route_enforces_the_resolved_verdict_not_the_surface_param(conn, db_url)
         body = client.get(f"/context?project=alpha&surface={full}", headers=h).json()
         assert body["trust"] == "restricted"
         assert "User keeps a personal journal" not in body["text"]
-        assert "Alpha runs on Postgres" in body["text"]
-        assert "Alpha shipped a release" in body["text"]  # its OWN allowlist still serves
+        assert "Alpha runs on Postgres" in body["text"]  # its OWN allowlist still serves
 
 
 def test_route_without_a_resolver_serves_unknown_whatever_surface_is_named(conn, db_url):
@@ -693,12 +668,12 @@ def test_route_without_a_resolver_serves_unknown_whatever_surface_is_named(conn,
     for body in (named, bare):
         assert body["trust"] == "restricted"
         assert "User keeps a personal journal" not in body["text"]
-        assert "Alpha shipped a release" not in body["text"]
+        assert "Alpha runs on Postgres" not in body["text"]
     assert named["text"] == bare["text"]
 
 
 # ---------------------------------------------------------------------------
-# Per-type quotas, helpful-first ranking, one timeline line per day
+# Per-type quotas, helpful-first ranking
 # ---------------------------------------------------------------------------
 
 
@@ -832,62 +807,6 @@ def test_restricted_board_shares_the_quotas(conn, db_url):
     assert set(out["note_ids"]) <= {i for g in ids.values() for i in g}
 
 
-def test_timeline_is_one_line_per_day_and_at_most_five_days(conn, db_url):
-    """Seven days of milestones, several on some days: the board carries each day's
-    highest-salience event, for the five newest days."""
-    _wipe(conn)
-    for days_ago in range(1, 8):
-        _event(
-            conn,
-            f"Plain event day {days_ago}",
-            salience=2,
-            days_ago=days_ago,
-            ref=f"tb:p{days_ago}",
-        )
-    _event(conn, "Big event on day two", salience=4, days_ago=2, ref="tb:big2")
-    _event(conn, "Other project same day", salience=3, days_ago=3, project="beta", ref="tb:b3")
-    text = _board(db_url, None)["text"]
-    lines = [ln for ln in text.splitlines() if re.search(r"\(t:\d+\)$", ln)]
-    assert len(lines) == 5
-    dates = [ln[2:7] for ln in lines]
-    assert dates == sorted(dates, reverse=True) and len(set(dates)) == 5
-    assert "Big event on day two" in text and "Plain event day 2" not in text
-    assert "Other project same day" in text and "Plain event day 3" not in text
-    assert "Plain event day 1" in text and "Plain event day 6" not in text
-
-
-def test_timeline_share_of_the_board_is_small(conn, db_url):
-    """Verbose milestones every day used to take about a quarter of the token budget."""
-    _wipe(conn)
-    for days_ago in range(1, 8):
-        for k in range(3):
-            _event(
-                conn,
-                f"Milestone {days_ago}-{k} " + "m" * 400,
-                salience=2,
-                days_ago=days_ago,
-                ref=f"tb:{days_ago}{k}",
-            )
-    _flood(conn, db_url)
-    text = _board(db_url, "alpha")["text"]
-    section = text.split("## Last 7 days", 1)[1]
-    assert len(section) < 0.15 * len(text)
-
-
-def test_a_busy_day_cannot_crowd_older_days_off_the_timeline(conn, db_url):
-    """Sixty qualifying events on the newest day (20 projects x the per-project-day
-    limit of three) must not push the oldest day's single event out of the pool the
-    one-per-day cut draws from."""
-    _wipe(conn)
-    for p in range(20):
-        for k in range(3):
-            _event(conn, f"Busy day {p}-{k}", days_ago=1, project=f"busy{p}", ref=f"tb:{p}-{k}")
-    _event(conn, "Quiet day five", days_ago=5, ref="tb:quiet")
-    text = _board(db_url, None)["text"]
-    assert "Quiet day five" in text
-    assert sum("Busy day" in ln for ln in text.splitlines()) == 1
-
-
 # ---------------------------------------------------------------------------
 # Hidden projects (SYNAPSE_BOARD_HIDE_PROJECTS / SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS)
 # ---------------------------------------------------------------------------
@@ -906,15 +825,10 @@ def _hide(monkeypatch, cross=None, always=None):
 
 
 def _hidden_fixture(conn, db_url):
-    """Two projects with an episode, a milestone and a project note each, an unlabeled
-    milestone and a global note. Each milestone has a day of its own: the digest keeps
-    one line per day, so two on one day would hide one of them whatever the filter did."""
+    """Two projects with an episode and a project note each, and a global note."""
     _wipe(conn)
     _episode(conn, "s-e", 1, "alpha", days_ago=1)
     _episode(conn, "s-s", 1, "synapse", days_ago=2)
-    _event(conn, "Alpha sync milestone", days_ago=1, project="alpha", ref="hp:1")
-    _event(conn, "Synapse board milestone", days_ago=2, project="synapse", ref="hp:2")
-    _event(conn, "Unlabeled milestone", days_ago=3, project=None, ref="hp:3")
     db = Database(db_url)
     _note(db, type="project", hook="Alpha project state", project="alpha")
     _note(db, type="project", hook="Synapse project state", project="synapse")
@@ -946,7 +860,7 @@ def test_no_hide_list_leaves_the_board_unchanged(conn, db_url, monkeypatch):
     _hidden_fixture(conn, db_url)
     _hide(monkeypatch)
     unset = _board(db_url, "synapse")["text"]
-    assert "Alpha sync milestone" in unset and "Unlabeled milestone" in unset
+    assert "Synapse project state" in unset and "Global user fact" in unset
     assert "2 episodes across 2 projects (most recent: alpha, synapse)." in unset
     _hide(monkeypatch, cross="", always=" , ")  # set but empty is the same as unset
     assert _board(db_url, "synapse")["text"] == unset
@@ -957,19 +871,14 @@ def test_hidden_project_is_off_other_boards_and_on_its_own(conn, db_url, monkeyp
     _hide(monkeypatch, cross="alpha")
 
     for other in ("synapse", None):
-        out = _board(db_url, other)
-        text = out["text"]
+        text = _board(db_url, other)["text"]
         assert "Alpha" not in text and "alpha" not in text
-        assert "Synapse board milestone" in text
-        assert "Unlabeled milestone" in text  # no project is not a hidden project
+        assert "Global user fact" in text
         assert "2 episodes across 1 projects (most recent: synapse)." in text
-        assert len(out["event_ids"]) == 2  # the serve record holds what was shown
 
     own = _board(db_url, "alpha")["text"]
-    assert "(alpha): Alpha sync milestone" in own
     assert "Alpha project state" in own
     assert "2 episodes across 2 projects (most recent: alpha, synapse)." in own
-    assert "Synapse board milestone" in own and "Unlabeled milestone" in own
 
 
 def test_always_hidden_project_is_off_its_own_board_too(conn, db_url, monkeypatch):
@@ -978,10 +887,9 @@ def test_always_hidden_project_is_off_its_own_board_too(conn, db_url, monkeypatc
 
     own = _board(db_url, "alpha")
     text = own["text"]
-    assert "Alpha sync milestone" not in text and "Alpha project state" not in text
+    assert "Alpha project state" not in text
     assert "(most recent: synapse)" in text and "across 1 projects" in text
     assert "Global user fact" in text and own["n_notes"] == 1  # global notes stay
-    assert "Synapse board milestone" in text and "Unlabeled milestone" in text
 
     other = _board(db_url, "synapse")["text"]
     assert "Alpha" not in other and "alpha" not in other
@@ -992,7 +900,7 @@ def test_always_list_wins_over_the_own_project_exception(conn, db_url, monkeypat
     _hidden_fixture(conn, db_url)
     _hide(monkeypatch, cross="alpha", always="alpha")
     text = _board(db_url, "alpha")["text"]
-    assert "Alpha sync milestone" not in text and "Alpha project state" not in text
+    assert "Alpha project state" not in text and "(most recent: synapse)" in text
 
 
 def test_hidden_project_notes_of_a_global_type_are_kept(conn, db_url, monkeypatch):
@@ -1011,15 +919,15 @@ def test_hidden_project_notes_of_a_global_type_are_kept(conn, db_url, monkeypatc
 
 def test_hidden_projects_leave_a_restricted_board_too(conn, db_url, monkeypatch):
     """The hide lists apply under every trust verdict: an allowlisted project that is
-    hidden leaves the restricted digest and banner (the scoped query path)."""
+    hidden leaves the restricted banner (the scoped query path)."""
     _hidden_fixture(conn, db_url)
     surface = register_restricted(conn, ["alpha", "synapse"])
     _hide(monkeypatch)
-    assert "Alpha sync milestone" in build_board(db_url, "synapse", surface)["text"]
+    shown = build_board(db_url, "synapse", surface)["text"]
+    assert "across 2 projects (most recent: alpha, synapse)." in shown
     _hide(monkeypatch, cross="alpha")
     text = build_board(db_url, "synapse", surface)["text"]
     assert "Alpha" not in text and "alpha" not in text
-    assert "Synapse board milestone" in text
     assert "across 1 projects (most recent: synapse)." in text
 
 
@@ -1058,9 +966,14 @@ def test_banner_exclusion_agrees_on_every_query_path(conn, db_url, monkeypatch):
 
 
 def test_recent_events_exclusion_keeps_unlabeled_events(conn, db_url):
+    """The timeline read's own exclusion: case is ignored, and an event with no project
+    is not one of the hidden projects."""
     from mcp_server.timeline_routes import _recent_events
 
-    _hidden_fixture(conn, db_url)
+    _wipe(conn)
+    _event(conn, "Alpha sync milestone", days_ago=1, project="Alpha", ref="hp:1")
+    _event(conn, "Synapse board milestone", days_ago=2, project="synapse", ref="hp:2")
+    _event(conn, "Unlabeled milestone", days_ago=3, project=None, ref="hp:3")
 
     def facts(**kw):
         return [e["fact"] for e in _recent_events(db_url, 7, 2, 10, None, **kw)]
@@ -1081,8 +994,6 @@ def test_hide_lists_match_project_labels_in_any_case(conn, db_url, monkeypatch):
     _wipe(conn)
     _episode(conn, "s-e", 1, "Alpha", days_ago=1)
     _episode(conn, "s-s", 1, "synapse", days_ago=2)
-    _event(conn, "Mixed-case sync milestone", days_ago=1, project="Alpha", ref="hc:1")
-    _event(conn, "Synapse board milestone", days_ago=2, project="synapse", ref="hc:2")
     db = Database(db_url)
     _note(db, type="project", hook="Mixed-case project state", project="Alpha")
     db.close()
@@ -1093,7 +1004,7 @@ def test_hide_lists_match_project_labels_in_any_case(conn, db_url, monkeypatch):
         assert "lpha" not in text and "Mixed-case" not in text
         assert "across 1 projects (most recent: synapse)." in text
         for own in ("Alpha", "alpha"):
-            assert "Mixed-case sync milestone" in _board(db_url, own)["text"]
+            assert "(most recent: Alpha, synapse)" in _board(db_url, own)["text"]
 
     _hide(monkeypatch, always="alpha")
     own = _board(db_url, "Alpha")["text"]

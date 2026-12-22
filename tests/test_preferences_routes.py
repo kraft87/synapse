@@ -32,7 +32,7 @@ from mcp_server.preferences_routes import (  # noqa: E402
     _OWNER,
     BLOCK_LINES,
     _top_preferences,
-    top_block,
+    render_block,
 )
 from tests.helpers.embed import onehot  # noqa: E402
 
@@ -186,9 +186,12 @@ def _prefer(db, slot, pref, polarity="rule", project=None):
     )
 
 
-def test_the_block_served_with_the_board_is_scoped_like_the_route(conn, db_url):
-    """``GET /context?parts=preferences`` renders these rows on the server (top_block):
-    the same rows, for the same caller, as ``/preferences/top``."""
+def _block(db_url, trust):
+    """The block a client renders from what ``/preferences/top`` serves this caller."""
+    return render_block(_top_preferences(db_url, BLOCK_LINES, trust.project_filter))
+
+
+def test_the_preferences_a_caller_is_served_are_scoped_by_its_trust(conn, db_url):
     _wipe(conn)
     db = Database(db_url)
     _prefer(db, 10, "User wants short answers", "rule")
@@ -196,7 +199,7 @@ def test_the_block_served_with_the_board_is_scoped_like_the_route(conn, db_url):
     _prefer(db, 12, "User dislikes mocks", "dislike", "beta")
     db.close()
 
-    header, *lines = top_block(db_url, FULL_TRUST).splitlines()
+    header, *lines = _block(db_url, FULL_TRUST).splitlines()
     assert header == "[Synapse preferences]"
     assert sorted(lines) == [
         "  - (dislikes) User dislikes mocks",
@@ -204,11 +207,11 @@ def test_the_block_served_with_the_board_is_scoped_like_the_route(conn, db_url):
         "  - (rule) User wants short answers",
     ]
     alpha = SurfaceTrust(trust="restricted", allowed_projects=("alpha",), known=True)
-    assert top_block(db_url, alpha) == ""  # nothing is labelled yet
+    assert _block(db_url, alpha) == ""  # nothing is labelled yet
     conn.execute("UPDATE preferences SET audience = 'work-safe'")
-    assert top_block(db_url, alpha) == "[Synapse preferences]\n  - (likes) User likes tabs in Go"
+    assert _block(db_url, alpha) == "[Synapse preferences]\n  - (likes) User likes tabs in Go"
     # Nothing to show is no block at all, header included.
-    assert top_block(db_url, UNKNOWN_SURFACE) == ""
+    assert _block(db_url, UNKNOWN_SURFACE) == ""
     _wipe(conn)
 
 
@@ -218,7 +221,7 @@ def test_the_block_holds_the_strongest_few(conn, db_url):
     ids = [_prefer(db, 20 + n, f"User rule number {n}") for n in range(BLOCK_LINES + 2)]
     db.reassert_preference(ids[-1])  # asserted twice: first, though it was stored last
     db.close()
-    header, *lines = top_block(db_url, FULL_TRUST).splitlines()
+    header, *lines = _block(db_url, FULL_TRUST).splitlines()
     assert header == "[Synapse preferences]" and len(lines) == BLOCK_LINES
     assert lines[0] == f"  - (rule) User rule number {BLOCK_LINES + 1}"
     _wipe(conn)

@@ -8,10 +8,10 @@ FastMCP's auth middleware by design), PG work in a threadpool, fail-soft JSON.
 Route (GET):
   /preferences/top?limit=8  -> {"status": "ok", "items": [{pref, polarity, assert_count, since}]}
 
-The block itself is rendered HERE (``top_block``) and served with the board by
-``GET /context?parts=board,preferences`` (mcp_server/board.py), so a session start is one
-request and every harness shows the same lines. ``/preferences/top`` stays for the
-clients released before that, which render the items themselves.
+No session-start hook prints the block any more: ``GET /context`` (mcp_server/board.py)
+answers a request for its ``preferences`` part with an empty string. ``/preferences/top``
+stays as the read route for the stored preferences, and ``render_block`` is the block's
+wording, which the client core's renderer is tested against.
 
 Ranked by (assert_count DESC, last_asserted DESC): the strongest, most-recently-reasserted
 preferences first. Across every project for the owner — a standing preference ("never use
@@ -126,19 +126,6 @@ def render_block(items: Iterable[Mapping[str, Any]]) -> str:
         polarity = item.get("polarity")
         lines.append(f"  - ({_MARK.get(polarity, polarity or '')}) {item['pref']}")
     return "\n".join(lines) if len(lines) > 1 else ""
-
-
-def top_served(db_url: str, trust: SurfaceTrust) -> tuple[str, list[int]]:
-    """``render_block`` for the top preferences a caller with ``trust`` is served (the
-    same scoping as ``/preferences/top``: ``_top_rows``), and the ids of the rows it
-    shows, in its order. Raises what the query raises."""
-    rows = _top_rows(db_url, BLOCK_LINES, trust.project_filter)
-    return render_block(rows), [int(row["id"]) for row in _shown(rows)]
-
-
-def top_block(db_url: str, trust: SurfaceTrust) -> str:
-    """``top_served``'s text alone."""
-    return top_served(db_url, trust)[0]
 
 
 def register(

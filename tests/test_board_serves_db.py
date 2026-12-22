@@ -1,8 +1,8 @@
 """DB-backed tests for the session-start serve record (schema 071, mcp_server/board_serves.py).
 
-One ``board_serves`` row per ``GET /context`` that built a part: the note, event and
-preference ids in the order the reply shows them, a hash of each block, and who it went
-to. The record is written after the reply, never changes it, records nothing for a
+One ``board_serves`` row per ``GET /context`` that built the board: the note ids in the
+order the reply shows them, a hash of the block, and who it went to. The event and
+preference columns stay empty: neither is served at a session start any more. The record is written after the reply, never changes it, records nothing for a
 private session, and records nothing (without an error) where 071 is not applied.
 Skips cleanly when no test DB is reachable (mirrors test_board.py)."""
 
@@ -33,7 +33,6 @@ from ingestion.schema_check import ColumnProbe  # noqa: E402
 from ingestion.surfaces import FULL_TRUST, UNKNOWN_SURFACE, SurfaceTrust  # noqa: E402
 from mcp_server import board_serves  # noqa: E402
 from mcp_server.board import _OWNER, build_board, register  # noqa: E402
-from mcp_server.preferences_routes import top_block  # noqa: E402
 
 _TOKEN = "test-board-serves-token"
 _AUTH = {"Authorization": f"Bearer {_TOKEN}"}
@@ -62,8 +61,8 @@ def _rows(conn) -> list[dict]:
 
 
 def _fixture(db_url, conn) -> None:
-    """Notes of every type, events on three days and three preferences: enough that
-    the board's section order differs from the notes' list order."""
+    """Notes of every type, so that the board's section order differs from the notes'
+    list order, and events and preferences, which no reply may show or record."""
     db = Database(db_url)
     for kind, hook in [
         ("reference", "Reference doc lives at docs/x.md"),
@@ -120,30 +119,32 @@ def test_a_session_start_records_what_it_showed_in_order(conn, db_url):
     headers = {**_AUTH, "User-Agent": "synapse-client/0.24.21 hermes"}
     with _client(db_url, resolve_trust=lambda _r: FULL_TRUST) as client:
         body = client.get(url, headers=headers).json()
-    text, prefs = body["text"], body["preferences"]
-    # The reply is byte for byte what the builders render: recording changes nothing.
+    text = body["text"]
+    # The reply is byte for byte what the builder renders: recording changes nothing.
     assert text == build_board(db_url, None, trust=FULL_TRUST)["text"]
-    assert prefs == top_block(db_url, FULL_TRUST)
+    assert body["preferences"] == ""
     assert set(body) == {"status", "trust", "text", "n_notes", "overflow", "preferences"}
 
     (row,) = _rows(conn)
     assert row["session_id"] == _SID and row["project"] is None
     assert row["trust"] == "full" and row["client"] == "synapse-client/0.24.21 hermes"
-    assert row["parts"] == ["board", "preferences"]
+    assert row["parts"] == ["board"]
     # In the order the board shows them, which is section order, not list order.
     assert row["note_ids"] == _ids(text, "n") and len(row["note_ids"]) == 5
-    assert row["event_ids"] == _ids(text, "t") and len(row["event_ids"]) == 3
-    by_pref = dict(
-        conn.execute("SELECT pref, id FROM preferences WHERE owner_id = %s", (_OWNER,)).fetchall()
-    )
-    shown = [line.split(") ", 1)[1] for line in prefs.splitlines()[1:]]
-    assert row["pref_ids"] == [by_pref[p] for p in shown]
+    assert row["event_ids"] == [] and row["pref_ids"] == []
     assert row["board_sha256"] == hashlib.sha256(text.encode()).hexdigest()
-    assert row["prefs_sha256"] == hashlib.sha256(prefs.encode()).hexdigest()
-    assert row["prefs_text"] == prefs
+    assert row["prefs_sha256"] is None and row["prefs_text"] is None
     assert row["board_lines"] == text.count("\n") + 1
     assert row["board_tokens"] == len(text) // 4
     assert row["notes_dropped"] == 0 and row["ms_build"] is not None
+
+
+def test_a_request_for_the_preferences_alone_is_not_recorded(conn, db_url):
+    _fixture(db_url, conn)
+    with _client(db_url, resolve_trust=lambda _r: FULL_TRUST) as client:
+        body = client.get(f"/context?parts=preferences&session={_SID}", headers=_AUTH).json()
+    assert body == {"status": "ok", "trust": "full", "preferences": ""}
+    assert _rows(conn) == []
 
 
 def test_the_analysis_questions_are_one_query_each(conn, db_url):
@@ -190,8 +191,7 @@ def test_a_restricted_serve_records_only_what_it_was_shown(conn, db_url):
     (row,) = _rows(conn)
     assert row["trust"] == "work-safe" and row["surface_id"] == "dev-work"
     assert row["note_ids"] == _ids(body["text"], "n") == []  # every note is personal
-    assert row["event_ids"] == _ids(body["text"], "t")
-    assert row["pref_ids"] == [] and row["prefs_text"] == body["preferences"] == ""
+    assert row["event_ids"] == [] and row["pref_ids"] == [] and row["prefs_text"] is None
 
 
 def test_an_unknown_caller_is_recorded_without_a_surface(conn, db_url):

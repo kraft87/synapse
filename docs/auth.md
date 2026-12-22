@@ -159,8 +159,8 @@ project is in the credential's scope.** An unlabelled item is never served.
 | Item | Label | Project test with a list | With `*` |
 | --- | --- | --- | --- |
 | Episodes (recall, `recall_full_turns`, `fetch`, `fetch_session`, the board's counts) | `episodes.audience` (schema 072) | `project` in the list | none; an episode with no project is in scope |
-| Timeline events (board, `/timeline/recent`) | `timeline_events.audience` (072) | `project` in the list | none |
-| Preferences (`/preferences/top`, the board's block) | `preferences.audience` (072) | `project` in the list | none |
+| Timeline events (`/timeline/recent`) | `timeline_events.audience` (072) | `project` in the list | none |
+| Preferences (`/preferences/top`) | `preferences.audience` (072) | `project` in the list | none |
 | Notes (board, recall, `fetch`) | `notes.audience` (053) when it was stated on `remember` (`audience_source = 'explicit'`), otherwise `notes.content_audience` (074), the verdict on the note's text | `project` in the list, so a note with no project is out | none |
 | KG facts | `kg_relationships.audience` (066), with no fall-through for facts from before 066 | every source project in the list (056) | none; the label alone decides |
 | Web research | `web_artifacts.audience` (063) | none: web research has no project | none |

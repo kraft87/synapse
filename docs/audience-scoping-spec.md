@@ -80,10 +80,10 @@ the backfill script).
 
 Until schema 072 `timeline_events` had no `audience` column: it already has `domain
 IN ('personal','technical')` (038), which fails open (NULL), and a second overlapping
-label was judged to invite drift. The board's last-7-days digest for a restricted surface
+label was judged to invite drift. The timeline read (`/timeline/recent`) for a restricted surface
 filters events by the surface's project allowlist, excluding NULL project (fail-closed).
 Schema 072 adds the column after all, for the label rule (section 2c): a project
-allowlist cannot keep a personal event of an allowlisted project off the board, and
+allowlist cannot keep a personal event of an allowlisted project from being served, and
 `domain` is a topic tag written by the timeline gate, never a serving rule. `domain` is only a tag on the event: no
 serving rule reads it (the dashboard's Timeline page filters on it, as an operator view).
 
@@ -302,8 +302,9 @@ project included, so an unknown caller serves *nothing* rather than everything.
 
 **Enforcement on a restricted surface** (v1, plus KG provenance from schema 056):
 
-- **Board**: notes filtered to `audience='work-safe'`; timeline digest and episodes
-  banner filtered by project allowlist, plus (schema 057) the caller's own uploads.
+- **Board**: notes filtered to `audience='work-safe'`; episodes banner filtered by
+  project allowlist, plus (schema 057) the caller's own uploads. (The board also had a
+  timeline digest under the same filter until 2026-12-22.)
 - **recall / recall_full_turns**: notes by `audience`; episodes (BM25 + vector legs) by
   `project = ANY(allowed_projects)`, widened by schema 057 to `OR surface_id = <caller>`
   for a credential-bound caller, so a restricted device reads its own uploads. **KG facts
@@ -316,9 +317,8 @@ project included, so an unknown caller serves *nothing* rather than everything.
 - **fetch(ids) / fetch_session**: same predicates — ids are guessable, drill-down must
   not bypass the overview filter.
 - **Plain-HTTP `POST /recall`**: same enforcement, resolved from the bearer.
-- **`/timeline/recent`**: the board digest's predicate. **`/preferences/top`**, and the
-  preferences block `/context` returns with the board (the same query): project
-  allowlist only. A preference has no tier and its merged text has no per-turn provenance,
+- **`/timeline/recent`**: the same project and own-upload predicate as the board's
+  banner. **`/preferences/top`**: project allowlist only. A preference has no tier and its merged text has no per-turn provenance,
   so a new preference is matched only against live preferences with the same readers: for
   every approved restricted device, both projects on its allowlist or both off it
   (case-insensitive, a missing project on no list; if the lists cannot be read, the same

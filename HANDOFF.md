@@ -11,6 +11,35 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-22 — board: the timeline digest and the preferences block are removed
+
+**What changed**
+
+- **The board has no "Last 7 days" section.** It holds the banner and the note hooks.
+  The room the section used goes to notes.
+- **`GET /context` serves no preferences block.** A client that asks for the part gets
+  `"preferences": ""` and prints nothing. The key stays so that an older client does not
+  read `/preferences/top` and render the block itself.
+- **Why.** A replay test on real sessions (2026-11-28, N=36) removed each block in turn.
+  The agent's first reply did not change (inside A/A noise). Only 7 of 100 timeline lines
+  and 2 of 245 preference lines were relevant to their session.
+- **Server only.** There is no plugin release. Old and new clients both keep working.
+- **`SYNAPSE_PREFS_BLOCK` now does nothing.** Clients keep it for older servers.
+- **The data stays.** Timeline events are still extracted and still fed by the git feeder,
+  but no session-start block reads them now. Preferences are still stored, and
+  `/preferences/top` still serves them.
+- **`board_serves` keeps its event and preference columns.** They are empty in new rows.
+
+**What to do**
+
+Nothing. The server image deploys itself.
+
+**Proven**
+
+- Tests: a board built with recent timeline events in the database has the same text as
+  one built without them. A request for the preferences part gets the same board and an
+  empty block, and a request for that part alone records no serve.
+
 ## 2026-12-22 — import: claude.ai and ChatGPT exports from the CLI (plugin 0.26.0)
 
 **What changed**
