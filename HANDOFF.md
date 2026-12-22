@@ -40,6 +40,57 @@ Nothing. The server image deploys itself.
   one built without them. A request for the preferences part gets the same board and an
   empty block, and a request for that part alone records no serve.
 
+## 2026-12-22 — one-shot `claude -p` calls get no board and are not uploaded (plugin 0.27.0)
+
+**What changed**
+
+- **A one-shot `claude -p` call is not a session.** A script that calls `claude -p` once
+  per item ran every plugin hook on every call: each call fetched a board it never read
+  and was uploaded as a one-turn episode. One batch job put about 2,700 episodes of
+  scraped text into memory that way. Such a call is now served nothing and its
+  transcript is not uploaded, whichever script starts it.
+- **How a call is recognised** (`plugin/scripts/oneshot.py`). The environment cannot
+  tell: `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli` for Remote Control and the desktop bridge
+  too. So there are two tests.
+  - At session start no transcript exists, so `board_block.py` reads the command line of
+    the Claude Code process (`CLAUDE_PID`, else the nearest Claude ancestor): print mode
+    (`-p` / `--print`) without `--input-format stream-json` and without `--resume` /
+    `--continue`.
+  - The upload also runs from the catch-up sweep, in another process, so
+    `ingest_hook.py` reads the transcript: every stamped `entrypoint` is `sdk-cli`, and
+    the prompts are exactly one with `turnOrigin: sdk` and none of any other origin.
+- **A skipped transcript is marked in the cursor file** (`oneshot: true`, the size it
+  had). The sweep does not come back to it. If the file grows, it is read whole and
+  judged again, and a call that became a conversation is uploaded from its first turn.
+- **`SYNAPSE_ONESHOT=1`** switches the guard off, for a user who wants their `claude -p`
+  calls in memory. This is a changed default: before, every such call was uploaded.
+- Both tests fail open. A process that cannot be read (Windows has neither `/proc` nor
+  `ps`), or a transcript from a Claude Code that does not stamp `turnOrigin`, is treated
+  as a session, which is the behaviour from before.
+
+**What to do**
+
+1. Run `synapse update`. Nothing changes on the server.
+2. A launcher that already passes `--settings '{"disableAllHooks":true}'` or
+   `--restricted` needs no change; it never ran the hooks.
+
+**Proven**
+
+- Tests (`tests/test_oneshot_guard.py`): the command-line cases, the transcript cases
+  (record shapes cut from real transcripts: a batch call, a batch call with a retry
+  notice, Remote Control, the bridge, stream-json with two prompts), the upload skip on
+  both paths with the cursor mark, the re-judge when the file grows, and the board hook.
+- Live, Claude Code 2.1.355 on Linux: a real `claude -p` call with the two hooks of this
+  branch made no `/context` request and logged `ONESHOT skip stop`; the same call with
+  `SYNAPSE_ONESHOT=1` requested its board.
+
+**Not covered**
+
+- The other session-start hooks (skills sync, config sync, the git feeder, the remember
+  spool, the catch-up sweep) and the per-prompt nudge still run on a one-shot call.
+- Not run on macOS or Windows. The `ps` fallback for macOS is covered by unit tests only.
+- Codex, Kimi, Hermes and Antigravity hooks are unchanged.
+
 ## 2026-12-22 — import: claude.ai and ChatGPT exports from the CLI (plugin 0.26.0)
 
 **What changed**

@@ -35,6 +35,9 @@ server's two pieces (server_parts), with the enrollment explainers in this plugi
 words (enroll.py), assembled. The hook adds the stdin payload's project and the JSON
 envelope.
 
+A one-shot `claude -p` call (a script's request, one prompt and one answer) is served
+nothing and makes no request: oneshot.py. SYNAPSE_ONESHOT=1 serves it like a session.
+
 Disable the board with SYNAPSE_BOARD=0 and the preferences with SYNAPSE_PREFS_BLOCK=0.
 Fail-open: any error prints nothing beyond that notice and exits 0 — a broken board
 must never break a session start.
@@ -49,6 +52,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import enroll
+import oneshot
 import synapse_project
 
 # The client core, reached the way synapse_project.py reaches it: plugin/ first on sys.path.
@@ -112,7 +116,18 @@ def _served(settings, payload: dict) -> tuple[str, str]:
     )
 
 
+def _oneshot() -> bool:
+    """True when this is a one-shot `claude -p` call and the guard is on. The setting is
+    read first: with the guard off, no process is looked at."""
+    try:
+        return oneshot.guard_on(config.live_settings()) and oneshot.process_is_oneshot()
+    except Exception:
+        return False
+
+
 def main() -> None:
+    if _oneshot():
+        return  # no board, no notice: nobody reads a script call's context
     try:
         notice = config.token_override_notice()
     except Exception:

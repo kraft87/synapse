@@ -87,6 +87,8 @@ Env (all optional):
                                a live session's own Stop hooks handle them)
   SYNAPSE_INGEST_CATCHUP_MAX   default 20 (files per sweep; the rest defer to
                                the next SessionStart, logged, never silent)
+  SYNAPSE_ONESHOT              default 0: the transcript of a one-shot `claude -p`
+                               call is not uploaded (oneshot.py); 1 uploads it
 """
 
 from __future__ import annotations
@@ -104,6 +106,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import oneshot
 import synapse_ingest_retry as retry
 import synapse_project
 from synapse_filelock import lock_exclusive
@@ -342,6 +345,27 @@ def _advance_cursor(
     _update_state(path, apply)
 
 
+def _mark_oneshot(path: str, size: int) -> None:
+    """Record that the file at ``size`` bytes is a one-shot `claude -p` call that was not
+    uploaded. The entry reads as "nothing new" while the file keeps that size, so the
+    catch-up sweep does not come back to it; if the file grows, its offset 0 has the
+    whole of it read and judged again. Not a successful upload, so the failure streak is
+    left as it is."""
+
+    def apply(state: dict[str, Any], now: float) -> None:
+        state[path] = {"offset": 0, "size": size, "ts": now, "oneshot": True}
+
+    _update_state(path, apply)
+
+
+def _oneshot_guard() -> bool:
+    """True unless SYNAPSE_ONESHOT=1 asks for one-shot calls to be uploaded."""
+    try:
+        return oneshot.guard_on(config.live_settings())
+    except Exception:
+        return True
+
+
 def _entry_sids(ent: dict[str, Any]) -> set[str] | None:
     """The session ids a cursor entry holds for its file (_advance_cursor), or None when
     it holds none it can be trusted on: an entry written before they were kept, or by a
@@ -499,6 +523,8 @@ def _ship(transcript_path: str, *, mode: str = "stop") -> tuple[int, int]:
     recovering never-shipped files is its entire point. A failed POST leaves the
     cursor at the failure point, so the next Stop or sweep resumes there.
 
+    A one-shot `claude -p` call is never shipped, on either path (oneshot.py).
+
     Private mode short-circuits everything: a session with a live marker file posts
     nothing, on either path (the catch-up sweep calls this per file, so it inherits
     the same check per session). The cursor is left alone, so if the marker later
@@ -543,6 +569,18 @@ def _ship(transcript_path: str, *, mode: str = "stop") -> tuple[int, int]:
             if _is_private(sid):
                 _log(f"PRIVATE skip {mode} {os.path.basename(transcript_path)} (record sid)")
                 return (0, 0)
+
+        # A one-shot `claude -p` call is a script's request, not a session: nothing of it
+        # is uploaded (oneshot.py). Judged only on a whole read, which is every file's
+        # first; a file that is a session by then was judged so on that read.
+        if (
+            start == 0
+            and _oneshot_guard()
+            and oneshot.transcript_is_oneshot(r for _, r in offset_recs)
+        ):
+            _mark_oneshot(transcript_path, eof)
+            _log(f"ONESHOT skip {mode} {os.path.basename(transcript_path)}")
+            return (0, 0)
 
         if cursor is None:
             if mode == "stop":
