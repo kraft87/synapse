@@ -30,6 +30,9 @@ use_core()
 from synapse_client import exports  # noqa: E402
 from synapse_client.settings import Settings  # noqa: E402
 
+CLAUDE_AI = exports.by_name("claude-ai")
+CHATGPT = exports.by_name("chatgpt")
+
 # -- exports as the vendors write them -------------------------------------------------
 
 
@@ -125,7 +128,7 @@ def test_a_claude_export_is_read_from_the_file_the_folder_and_the_zip(tmp_path: 
         z.write(file, "conversations.json")
         z.writestr("users.json", "[]")
     for path in (file, file.parent, archive):
-        found, skipped = exports.read(path, exports.CLAUDE_AI)
+        found, skipped = exports.read(path, CLAUDE_AI)
         assert [(c.id, c.turns, c.title) for c in found] == [
             ("c-old", 1, "About c-old"),
             ("c-new", 3, "About c-new"),
@@ -146,7 +149,7 @@ def test_chatgpt_shards_are_all_read_and_temporary_chats_are_left_out(tmp_path: 
         ],
     )
     write(tmp_path / "shared_conversations.json", [{"id": "not-read"}])
-    found, skipped = exports.read(tmp_path, exports.CHATGPT)
+    found, skipped = exports.read(tmp_path, CHATGPT)
     # The replaced reply is not on the branch the conversation ended on: not counted.
     assert [(c.id, c.turns) for c in found] == [("g1", 2), ("g2", 1)]
     assert skipped == {exports.TEMPORARY: 1, exports.REPEATED: 1}
@@ -159,7 +162,7 @@ def test_conversations_with_nothing_to_import_are_counted(tmp_path: Path) -> Non
     only_reply = claude_convo("c-reply", 1)
     only_reply["chat_messages"] = only_reply["chat_messages"][1:]
     file = write(tmp_path / "conversations.json", [empty, no_id, only_reply, "junk"])
-    found, skipped = exports.read(file, exports.CLAUDE_AI)
+    found, skipped = exports.read(file, CLAUDE_AI)
     # A reply with no question before it is still a turn on the server: it is kept.
     assert [(c.id, c.turns) for c in found] == [("c-reply", 1)]
     assert skipped == {exports.NO_TURNS: 1, exports.NO_ID: 1}
@@ -169,36 +172,36 @@ def test_the_other_vendor_s_export_is_named(tmp_path: Path) -> None:
     claude = write(tmp_path / "a" / "conversations.json", [claude_convo("c1")])
     chatgpt = write(tmp_path / "b" / "conversations.json", [chatgpt_convo("g1")])
     with pytest.raises(exports.NotAnExport, match="synapse import chatgpt"):
-        exports.read(chatgpt, exports.CLAUDE_AI)
+        exports.read(chatgpt, CLAUDE_AI)
     with pytest.raises(exports.NotAnExport, match="synapse import claude-ai"):
-        exports.read(claude, exports.CHATGPT)
+        exports.read(claude, CHATGPT)
 
 
 def test_what_is_not_an_export(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
-        exports.read(tmp_path / "missing", exports.CLAUDE_AI)
+        exports.read(tmp_path / "missing", CLAUDE_AI)
     (tmp_path / "empty").mkdir()
     with pytest.raises(exports.NotAnExport, match=r"no conversations\.json"):
-        exports.read(tmp_path / "empty", exports.CLAUDE_AI)
+        exports.read(tmp_path / "empty", CLAUDE_AI)
     not_a_list = tmp_path / "conversations.json"
     not_a_list.write_text('{"conversations": []}')
     with pytest.raises(exports.NotAnExport, match="not a list"):
-        exports.read(not_a_list, exports.CLAUDE_AI)
+        exports.read(not_a_list, CLAUDE_AI)
     not_a_list.write_text("not json")
     with pytest.raises(exports.NotAnExport, match="not JSON"):
-        exports.read(not_a_list, exports.CLAUDE_AI)
+        exports.read(not_a_list, CLAUDE_AI)
 
 
 def test_batches_never_cut_a_conversation(tmp_path: Path) -> None:
     file = write(
         tmp_path / "conversations.json", [claude_convo(f"c{i}", 2, i + 1) for i in range(5)]
     )
-    found, _ = exports.read(file, exports.CLAUDE_AI)
+    found, _ = exports.read(file, CLAUDE_AI)
     by_count = exports.batches(found, max_conversations=2)
     assert [[c.id for c in b] for b in by_count] == [["c0", "c1"], ["c2", "c3"], ["c4"]]
     by_size = exports.batches(found, max_bytes=found[0].size + 1)
     assert [len(b) for b in by_size] == [1, 1, 1, 1, 1]  # each larger than what is left
-    body = exports.payload(exports.CLAUDE_AI, by_count[0])
+    body = exports.payload(CLAUDE_AI, by_count[0])
     assert body == {
         "format": "claude_ai",
         "source": "claude-ai-import",

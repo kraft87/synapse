@@ -50,9 +50,19 @@ class Kind(NamedTuple):
     marker: str
 
 
-CLAUDE_AI = Kind("claude-ai", "claude_ai", "claude.ai", "chat_messages")
-CHATGPT = Kind("chatgpt", "chatgpt", "ChatGPT", "mapping")
-KINDS: Mapping[str, Kind] = {kind.name: kind for kind in (CLAUDE_AI, CHATGPT)}
+CLAUDE_AI = "claude-ai"
+CHATGPT = "chatgpt"
+#: The subcommands: one per vendor whose export is read.
+NAMES = (CLAUDE_AI, CHATGPT)
+
+
+def by_name(name: str) -> Kind:
+    """The export the subcommand ``name`` reads. RAISES KeyError for a name not in NAMES."""
+    if name == CLAUDE_AI:
+        return Kind(CLAUDE_AI, "claude_ai", "claude.ai", "chat_messages")
+    if name == CHATGPT:
+        return Kind(CHATGPT, "chatgpt", "ChatGPT", "mapping")
+    raise KeyError(name)
 
 
 class Conversation(NamedTuple):
@@ -221,8 +231,8 @@ def read(path: str | Path, kind: Kind) -> tuple[list[Conversation], Counter[str]
             f"no conversations.json in {path}: give the export's zip, the folder it was "
             "extracted to, or the conversations file"
         )
-    other = next(k for k in KINDS.values() if k is not kind)
-    summarize = _claude if kind is CLAUDE_AI else _chatgpt
+    other = by_name(CHATGPT if kind.name == CLAUDE_AI else CLAUDE_AI)
+    summarize = _claude if kind.name == CLAUDE_AI else _chatgpt
     out: list[Conversation] = []
     skipped: Counter[str] = Counter()
     seen: set[str] = set()
@@ -239,7 +249,7 @@ def read(path: str | Path, kind: Kind) -> tuple[list[Conversation], Counter[str]
                 continue
             ours += kind.marker in convo
             theirs += other.marker in convo and kind.marker not in convo
-            if kind is CHATGPT and convo.get("is_do_not_remember"):
+            if kind.name == CHATGPT and convo.get("is_do_not_remember"):
                 skipped[TEMPORARY] += 1
                 continue
             sid, title, last_at, turns = summarize(convo)

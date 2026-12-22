@@ -89,11 +89,11 @@ def send(client: Client, kind: exports.Kind, batch: list[exports.Conversation]) 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv[0] not in exports.KINDS:
-        names = " | ".join(exports.KINDS)
+    if not argv or argv[0] not in exports.NAMES:
+        names = " | ".join(exports.NAMES)
         print(f"usage: synapse import {{{names}}} PATH [--yes] [--dry-run]", file=sys.stderr)
         return 2
-    kind = exports.KINDS[argv[0]]
+    kind = exports.by_name(argv[0])
     program = f"synapse import {kind.name}"
     ap = argparse.ArgumentParser(
         prog=program,
