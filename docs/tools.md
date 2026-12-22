@@ -148,6 +148,7 @@ Env or `settings.json` only:
 | `SYNAPSE_TIMELINE_REPOS` | Comma/space-separated repo paths for the timeline git feeder. Unset means the feeder does nothing. |
 | `SYNAPSE_BOARD` | `0` disables the session-start board block. |
 | `SYNAPSE_PREFS_BLOCK` | `0` disables the session-start preferences block. |
+| `SYNAPSE_ONESHOT` | `1` treats a one-shot `claude -p` call as a session. By default such a call (print mode, the prompt as text, no `--resume` or `--continue`) is served no board and its transcript is not uploaded. |
 | `SYNAPSE_RECALL_NUDGE` | `0` disables the per-prompt recall/remember reminder. |
 | `SYNAPSE_RECALL_FEEDBACK_NUDGE` | `1` enables the post-recall reminder to label results via `recall_feedback` (default off: the labels are offline tuning data). |
 | `SYNAPSE_PROMPT_TIMESTAMP` | `0` disables the per-prompt timestamp line (`[Wed 2026-08-26 15:55:01 EDT]`, host-local time; on by default so `remember()` and timeline references know the current moment, weekday included). |

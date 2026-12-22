@@ -231,6 +231,15 @@ def _reset_fact_audience_probe():
 
 
 @pytest.fixture(autouse=True)
+def _not_a_oneshot_call(monkeypatch):
+    """Keep the one-shot guard (plugin/scripts/oneshot.py) out of every test but its own.
+    The guard reads the command line of the Claude Code process the suite runs under, so
+    a suite started from a `claude -p` call would see its session-start hooks print
+    nothing. tests/test_oneshot_guard.py clears this to test the guard."""
+    monkeypatch.setenv("SYNAPSE_ONESHOT", "1")
+
+
+@pytest.fixture(autouse=True)
 def _scratch_synapse_home(tmp_path_factory, monkeypatch):
     """Point SYNAPSE_HOME (~/.synapse: the client's config.json, lib/ and bin/) at an
     empty scratch dir for every test. Many client tests isolate CLAUDE_CONFIG_DIR and
