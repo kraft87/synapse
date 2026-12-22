@@ -23,6 +23,9 @@ Usage:
     synapse-import --batch-size N        # records per POST (default 500)
     synapse import hermes [--hermes-home PATH] [--yes] [--dry-run]
                                          # past Hermes sessions instead (import_hermes.py)
+    synapse import claude-ai PATH [--yes] [--dry-run]
+    synapse import chatgpt PATH [--yes] [--dry-run]
+                                         # a data export's conversations (import_export.py)
 
 The interactive run offers a date-range prompt (by each file's last-activity
 date) before the cost summary, so a first import can be bounded — extraction
@@ -221,6 +224,10 @@ def main(argv: list[str] | None = None) -> int:
         import import_hermes  # past Hermes sessions, from its state.db
 
         return import_hermes.main(argv[1:])
+    if argv and argv[0] in ("claude-ai", "chatgpt"):
+        import import_export  # a claude.ai or ChatGPT data export's conversations
+
+        return import_export.main(argv)
     ap = argparse.ArgumentParser(
         prog="synapse-import",
         description="Bulk-import existing Claude Code transcripts into Synapse "

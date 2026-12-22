@@ -295,6 +295,26 @@ of what was sent (`~/.synapse/shipped/hermes/`): a turn the provider sent is not
 again, and the provider does not send again what the import sent. It sends the stored
 text as it is; the server redacts the credentials it recognises at ingest.
 
+History from claude.ai or ChatGPT comes from the vendor's data export (claude.ai:
+Settings, Privacy, Export data; ChatGPT: Settings, Data controls, Export data). Give the
+command the zip as downloaded, the folder it was extracted to, or the conversations file:
+
+```
+synapse import claude-ai ~/Downloads/data-2026-12-01.zip     # --dry-run lists, sends nothing
+synapse import chatgpt ~/Downloads/chatgpt-export.zip
+```
+
+Only the conversations are read (`conversations.json`, and for a newer ChatGPT export
+every `conversations-NNN.json` shard). The projects, memories, users and attached files
+of an export are not imported. The export holds the text of each turn: of an attachment
+only the file name is stored, and tool calls are not. A ChatGPT temporary chat is not
+sent. The prompts are the same: an optional date range by each conversation's last
+activity, a summary, a confirmation. The server must be at a version that takes these
+formats; an older one is named and nothing is imported. The same export can still go
+through the server-side backfill instead (`python -m ingestion.claude_ai_backfill`,
+`python -m ingestion.openai_backfill`, run like the Codex one below): both ways store
+the same turns under the same ids, so running both adds nothing.
+
 Past Codex sessions go through a server-side backfill. On the server box, from the repo
 directory (`--dry-run` first shows the count; `--since-days N` bounds the spend):
 

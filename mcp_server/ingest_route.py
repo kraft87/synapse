@@ -18,6 +18,32 @@ from mcp_server.http_helpers import err, unauthorized
 logger = logging.getLogger(__name__)
 
 
+#: The ``format`` values whose records are conversations of a vendor's data export.
+EXPORT_FORMATS = ("claude_ai", "chatgpt")
+
+
+def _export_episodes(record_format: str, records: list[Any], source_label: str) -> list[Any]:
+    """The episodes of exported conversations (``EXPORT_FORMATS``), by the backfills'
+    parsers. A record that is not a conversation is skipped."""
+    if record_format == "claude_ai":
+        from ingestion.claude_ai_client import ClaudeAIParser
+
+        return [
+            ep
+            for convo in records
+            if isinstance(convo, dict)
+            for ep in ClaudeAIParser.parse_conversation(convo)
+        ]
+    from ingestion.openai_client import OpenAIChatParser
+
+    return [
+        ep
+        for convo in records
+        if isinstance(convo, dict)
+        for ep in OpenAIChatParser.parse_conversation(convo, source_label)
+    ]
+
+
 def register(
     mcp: FastMCP,
     db_url: Callable[[], str],
@@ -43,7 +69,8 @@ def register(
 
         Any client that runs the real ``claude`` CLI fires this same hook.
         Body: {"records": [...], "project": optional, "source": optional,
-        "format": optional ("claude_code" default | "codex" | "messages"), "session_id": optional}.
+        "format": optional ("claude_code" default | "codex" | "messages" | "claude_ai" |
+        "chatgpt"), "session_id": optional}.
 
         ``format: "codex"`` parses the records as Codex CLI rollout lines via
         ``CodexRolloutParser`` instead. A pushed tail usually lacks the rollout's
@@ -54,6 +81,13 @@ def register(
         ``format: "messages"`` takes OpenAI-style chat messages from a client with no
         transcript file (``MessagesParser``). It requires ``client`` (the platform label,
         see ``valid_client``) and ``session_id``; ``cwd`` and ``model`` are optional.
+
+        ``format: "claude_ai"`` and ``format: "chatgpt"`` take conversations as the vendor's
+        data export holds them (``synapse import claude-ai`` / ``chatgpt``): each record is
+        one conversation of the export's ``conversations.json``, whole. They are parsed by
+        the parsers the server-side backfills use (``ClaudeAIParser``,
+        ``OpenAIChatParser``), so an import and a backfill of the same export give the same
+        span ids. ``project`` is not read: an exported conversation has none.
 
         Provenance (schema 057): each stored turn is stamped with the surface the BEARER
         resolves to, which is what lets a restricted device read its own uploads back.
@@ -86,7 +120,7 @@ def register(
         }
         record_format = body.get("format") or "claude_code"
         session_id_hint = body.get("session_id")
-        if record_format not in ("claude_code", "codex", "messages"):
+        if record_format not in ("claude_code", "codex", "messages", *EXPORT_FORMATS):
             return err(f"unknown format {record_format!r}", 400)
         client = body.get("client")
         if record_format == "messages":
@@ -127,6 +161,8 @@ def register(
                     cwd=body.get("cwd"),
                     model=body.get("model"),
                 )
+            elif record_format in EXPORT_FORMATS:
+                episodes = _export_episodes(record_format, records, source_label)
             else:
                 episodes = JSONLParser().parse_records(
                     records, source_label, project_override, project_by_cwd=project_by_cwd or None
