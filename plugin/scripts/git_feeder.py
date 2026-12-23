@@ -34,6 +34,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oneshot
 import synapse_project
 from config import _cfg, post_json
 
@@ -123,6 +124,8 @@ def main() -> None:
     repos = _repos()
     if not repos:
         return  # feature off until repos are configured
+    if oneshot.skip_hook():
+        return  # a one-shot `claude -p` call: the next session pushes the commits
     try:
         since_days = int(_cfg("SYNAPSE_TIMELINE_SINCE_DAYS", "30") or "30")
     except ValueError:  # a mistyped setting falls back to the default, not a traceback

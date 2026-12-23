@@ -737,6 +737,8 @@ def main() -> None:
     transcript_path = payload.get("transcript_path") or ""
 
     if len(sys.argv) >= 2 and sys.argv[1] == "--catchup":
+        if oneshot.skip_hook():
+            return  # a one-shot `claude -p` call: the next session runs the sweep
         # Say so when uploads keep failing. Before the sweep runs, so the line
         # reflects the streak as it stood; a sweep that succeeds ends the streak.
         _emit_failure_warning()
