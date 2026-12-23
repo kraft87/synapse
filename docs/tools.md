@@ -93,7 +93,7 @@ are fail-soft: an unreachable server is a silent no-op.
 | `SessionStart` | `skills_sync.py` | Two-way sync between the server and `~/.claude/skills` (plus `.claude/skills` at the session's project root: the marker's folder or the git toplevel, which Claude Code reads from any subfolder). Newest edit wins per skill, with an append-only server-side history. A local delete never retires anything; a skill retired on the server, moved to another scope, or not this machine's to read (a work-role machine gets only its allowlisted projects' skills) is removed from machines whose copy is still exactly a version Synapse delivered (whatever its timestamp); a copy edited after a retirement is pushed back instead. Off by default. |
 | `SessionStart` | `config_sync.py` | Mirrors your `CLAUDE.md` and `rules/*.md` to the server so the dream lane can propose config edits. Off by default. |
 | `SessionStart` | `git_feeder.py` | Pushes commit subjects from repos listed in `SYNAPSE_TIMELINE_REPOS` to the server's timeline. Off until configured. |
-| `SessionStart` | `board_block.py` | One request (`GET /context?parts=board,preferences`), two blocks printed into the session's context. The board: curated note hooks, the last week's milestones, and what memory exists at all. Server-rendered, hard-capped (~80 lines / ~2K tokens), scoped to the session's project (labelled like every hook: `.synapse-project` marker, else git toplevel, else folder name). On a 401 from an unenrolled machine it prints why instead. The preferences: your top standing preferences (max 7 lines), rendered by the server too. Not query-scoped, because preferences are few and apply to every turn. The request names the session (`session=`, not for a private session), and the server records the note, event and preference ids it served to it in `board_serves` (schema 071). |
+| `SessionStart` | `board_block.py` | One request (`GET /context?parts=board,preferences`), printed into the session's context. The board: curated note hooks and what memory exists at all. Server-rendered, hard-capped (~80 lines / ~2K tokens), scoped to the session's project (labelled like every hook: `.synapse-project` marker, else git toplevel, else folder name). On a 401 from an unenrolled machine it prints why instead. The `preferences` part is always empty: the server no longer serves that block. The request names the session (`session=`, not for a private session), and the server records the note ids it served to it in `board_serves` (schema 071). |
 | `SessionStart` | `ingest_hook.py --catchup` | Sweeps up transcripts from sessions that ended without the `Stop` hook shipping them: anything modified in the last `SYNAPSE_INGEST_CATCHUP_DAYS` (default 3), plus any transcript whose upload failed, however old. When uploads keep failing, it prints one line saying since when and why. Transcripts the hook never tried to upload, such as history from before install, are left to `synapse-import`. |
 | `SessionStart` | `remember_spool.py session-start` | Probes the write lane. Server up and the spool non-empty means it flushes; server down means it tells the model to route memory writes through the CLI until it recovers. |
 | `SessionEnd` | `private_mode.py --session-end` | Removes the local private-mode marker for the session that just ended. The server-side row is left in place on purpose. |
@@ -147,7 +147,7 @@ Env or `settings.json` only:
 |----------|---------|
 | `SYNAPSE_TIMELINE_REPOS` | Comma/space-separated repo paths for the timeline git feeder. Unset means the feeder does nothing. |
 | `SYNAPSE_BOARD` | `0` disables the session-start board block. |
-| `SYNAPSE_PREFS_BLOCK` | `0` disables the session-start preferences block. |
+| `SYNAPSE_PREFS_BLOCK` | No effect with a current server, which serves no preferences block. `0` disables the block of an older server. |
 | `SYNAPSE_ONESHOT` | `1` treats a one-shot `claude -p` call as a session. By default such a call (print mode, the prompt as text, no `--resume` or `--continue`) is served no board and its transcript is not uploaded. |
 | `SYNAPSE_RECALL_NUDGE` | `0` disables the per-prompt recall/remember reminder. |
 | `SYNAPSE_RECALL_FEEDBACK_NUDGE` | `1` enables the post-recall reminder to label results via `recall_feedback` (default off: the labels are offline tuning data). |
@@ -176,9 +176,9 @@ unreachable server is a silent no-op.
 - **Timeline git feeder** — **off** (opt-in). When `SYNAPSE_TIMELINE_REPOS` is set, sends
   commit subjects, dates, and a coarse salience score from those repos. Unset means nothing
   runs.
-- **Board and preferences blocks** — **on**, but they *send* nothing: they read
-  `GET /context` (one request for both) and print bounded blocks into your context. Off:
-  `SYNAPSE_BOARD=0`, `SYNAPSE_PREFS_BLOCK=0`.
+- **Board block** — **on**, but it *sends* nothing: it reads `GET /context` and prints one
+  bounded block into your context. Off: `SYNAPSE_BOARD=0`. An older server also serves a
+  preferences block; `SYNAPSE_PREFS_BLOCK=0` turns that off.
 - **Memory-write spool** — **on**. Sends nothing extra: it replays a `remember()` you already
   asked for but that failed to reach the server. Until it succeeds the note sits in a local
   jsonl file, and you can inspect or drop it (`remember_spool.py list`, or delete the file).

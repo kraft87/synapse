@@ -49,7 +49,7 @@ def _quota_order(notes):
 
 
 def _old_cap_loop(
-    project, n_episodes, project_names, notes, events, notice, n_projects=None, owner_hint=""
+    project, n_episodes, project_names, notes, notice, n_projects=None, owner_hint=""
 ):
     """The cap loop as it was before ``_fit_notes``, apart from the return, the banner's
     project count and owner hint passed through to ``_render``, and the victim: the last note of the
@@ -58,7 +58,7 @@ def _old_cap_loop(
     dropped = 0
     order = _quota_order(notes)
     floor = _render(
-        project, n_episodes, project_names, [], len(notes), events, notice, n_projects, owner_hint
+        project, n_episodes, project_names, [], len(notes), notice, n_projects, owner_hint
     )
     can_reach_cap = _fits(floor)
     while True:
@@ -68,7 +68,6 @@ def _old_cap_loop(
             project_names,
             kept,
             dropped,
-            events,
             notice,
             n_projects,
             owner_hint,
@@ -80,11 +79,9 @@ def _old_cap_loop(
     return text, kept, dropped
 
 
-def _assert_same(project, n_episodes, names, notes, events, notice) -> int:
-    old_text, old_kept, old_dropped = _old_cap_loop(
-        project, n_episodes, names, notes, events, notice
-    )
-    text, kept, dropped = _fit_notes(project, n_episodes, names, notes, events, notice)
+def _assert_same(project, n_episodes, names, notes, notice) -> int:
+    old_text, old_kept, old_dropped = _old_cap_loop(project, n_episodes, names, notes, notice)
+    text, kept, dropped = _fit_notes(project, n_episodes, names, notes, notice)
     assert text == old_text
     assert [n["id"] for n in kept] == [n["id"] for n in old_kept]
     assert dropped == old_dropped
@@ -113,16 +110,9 @@ def _notes(rng: random.Random, n: int, hook_len: tuple[int, int], newline_rate: 
     return out
 
 
-def _events(rng: random.Random, n: int) -> list[dict[str, Any]]:
-    return [
-        {
-            "id": rng.choice([None, i]),
-            "date": "2026-10-0" + str(1 + i % 9),
-            "project": rng.choice([None, "alpha", "beta"]),
-            "fact": "f" * rng.randint(1, 320),  # past the 200-char render clamp sometimes
-        }
-        for i in range(n)
-    ]
+def _notice_lines(n: int, line: str = "short notice") -> str | None:
+    """A notice that takes ``n`` lines of the board; None for no lines."""
+    return "\n".join([line] * n) if n else None
 
 
 def _db_ordered(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -147,23 +137,25 @@ def test_matches_old_loop_on_random_boards(seed):
         if rng.random() < 0.5:
             notes = _db_ordered(notes)
         names = [f"proj{i}" for i in range(rng.randint(0, 12))]
-        notice = rng.choice([None, "n" * rng.randint(1, 4000)])
+        # One long line moves the token cap's boundary, several short ones the line cap's.
+        notice = rng.choice(
+            [None, "n" * rng.randint(1, 4000), _notice_lines(rng.randint(1, 12), "n" * 40)]
+        )
         _assert_same(
             rng.choice([None, "alpha"]),
             rng.randint(0, 60000),
             names,
             notes,
-            _events(rng, rng.randint(0, 10)),
             notice,
         )
 
 
-def _sweep(notes, pads, *, events=(), project="alpha") -> list[int]:
+def _sweep(notes, pads, *, project="alpha") -> list[int]:
     """Old vs new for each notice length in ``pads``: the notice line is padding that
     slides the token cap's boundary along the drop order one char at a time."""
     seen = []
     for pad in pads:
-        seen.append(_assert_same(project, 1234, ["alpha", "beta"], notes, list(events), "w" * pad))
+        seen.append(_assert_same(project, 1234, ["alpha", "beta"], notes, "w" * pad))
     return seen
 
 
@@ -189,13 +181,13 @@ def test_k0_fitting_while_k1_does_not_is_kept_at_k0():
     hit = False
     for pad in range(7300, 7950):
         notice = "w" * pad
-        if _assert_same("alpha", 1234, ["alpha", "beta"], notes, [], notice) != 0:
+        if _assert_same("alpha", 1234, ["alpha", "beta"], notes, notice) != 0:
             continue
-        old_kept = _old_cap_loop("alpha", 1234, ["alpha", "beta"], notes, [], notice)[1]
+        old_kept = _old_cap_loop("alpha", 1234, ["alpha", "beta"], notes, notice)[1]
         if old_kept:  # k=0 fit; now render the board one drop later
             victim = _quota_order(notes)[-1]
             one_drop = [n for n in notes if n is not victim]
-            if not _fits(_render("alpha", 1234, ["alpha", "beta"], one_drop, 1, [], notice)):
+            if not _fits(_render("alpha", 1234, ["alpha", "beta"], one_drop, 1, notice)):
                 hit = True
     assert hit
 
@@ -208,7 +200,7 @@ def test_token_cap_boundary_across_the_99_to_100_rollover():
     notes = _db_ordered(_notes(rng, 110, (0, 3)))
 
     def k_at(pad: int) -> int:
-        return _fit_notes("alpha", 1234, ["alpha", "beta"], notes, [], "w" * pad)[2]
+        return _fit_notes("alpha", 1234, ["alpha", "beta"], notes, "w" * pad)[2]
 
     # Locate the padding where the answer reaches k=99 (cheap: the new search), then
     # walk that window char by char against the old loop.
@@ -218,29 +210,27 @@ def test_token_cap_boundary_across_the_99_to_100_rollover():
     assert {98, 99, 100, 101} <= set(seen)
 
 
-def test_line_cap_boundary_with_events_and_notice():
-    """The line cap: 100 notes, the boundary moved by one line per timeline event and
-    by the notice line."""
+def test_line_cap_boundary_moves_with_the_notice():
+    """The line cap: 100 notes, the boundary moved one line at a time by a notice of
+    zero to twelve lines."""
     rng = random.Random(5)
     notes = _db_ordered(_notes(rng, 100, (5, 40)))
-    seen = set()
-    for n_events in range(11):
-        events = _events(random.Random(n_events), n_events)
-        for notice in (None, "short notice"):
-            seen.add(_assert_same(None, 99, ["alpha"], notes, events, notice))
+    seen = {
+        _assert_same(None, 99, ["alpha"], notes, _notice_lines(n_lines)) for n_lines in range(13)
+    }
     assert len(seen) > 10
 
 
 def test_floor_over_cap_keeps_every_note():
     names = [f"project-{i}-" + "z" * 800 for i in range(12)]
     notes = _notes(random.Random(1), 20, (10, 30))
-    assert _assert_same(None, 1, names, notes, [], None) == 0
+    assert _assert_same(None, 1, names, notes, None) == 0
 
 
 def test_no_notes_and_one_giant_note():
-    assert _assert_same(None, 0, [], [], [], None) == 0
+    assert _assert_same(None, 0, [], [], None) == 0
     giant = [{"id": 1, "type": "user", "hook": "Giant " + "x" * 9000, "updated_at": _T0}]
-    assert _assert_same(None, 0, [], giant, [], None) == 1
+    assert _assert_same(None, 0, [], giant, None) == 1
 
 
 def test_renders_logarithmically_for_a_large_board(monkeypatch):
@@ -257,6 +247,6 @@ def test_renders_logarithmically_for_a_large_board(monkeypatch):
         return real_render(*args, **kwargs)
 
     monkeypatch.setattr(board, "_render", counting_render)
-    _, kept, dropped = _fit_notes("alpha", 50000, ["alpha"], notes, [], None)
+    _, kept, dropped = _fit_notes("alpha", 50000, ["alpha"], notes, None)
     assert dropped > 150 and len(kept) + dropped == 240
     assert calls <= 2 + math.ceil(math.log2(240))

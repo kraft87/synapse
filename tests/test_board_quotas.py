@@ -1,7 +1,7 @@
-"""The board's per-type quotas and the timeline trim (mcp_server/board.py ``_keep_order``,
-``_fit_notes``, ``_one_per_day``). Pure Python, no DB: the DB-backed tests in
-test_board.py run the same policy through ``build_board``, and test_board_cap.py pins the
-binary-searched cap to a one-drop-at-a-time loop in this order."""
+"""The board's per-type quotas (mcp_server/board.py ``_keep_order``, ``_fit_notes``).
+Pure Python, no DB: the DB-backed tests in test_board.py run the same policy through
+``build_board``, and test_board_cap.py pins the binary-searched cap to a
+one-drop-at-a-time loop in this order."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from mcp_server.board import _EVENT_DAYS, _fit_notes, _keep_order, _one_per_day
+from mcp_server.board import _fit_notes, _keep_order
 
 _T0 = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
 _TYPES = ("feedback", "user", "project", "reference")
@@ -102,7 +102,7 @@ def test_a_feedback_flood_leaves_room_for_every_other_type():
     """The shape that starved the board for eight weeks: 65 feedback hooks alone overflow
     the cap, and user, project and reference notes went first. Through the real fit."""
     notes = _pool({"feedback": 65, "user": 119, "project": 30, "reference": 70}, hook="w" * 140)
-    text, kept, dropped = _fit_notes("alpha", 50000, ["alpha"], notes, [], None)
+    text, kept, dropped = _fit_notes("alpha", 50000, ["alpha"], notes, None)
     shown = Counter(n["type"] for n in kept)
     assert dropped > 0 and len(text) // 4 <= 2000
     assert all(shown[t] > 0 for t in _TYPES), shown
@@ -113,55 +113,13 @@ def test_a_feedback_flood_leaves_room_for_every_other_type():
 
 def test_everything_fits_so_nothing_is_dropped_and_order_is_the_lists():
     notes = [_note(3, "user", helpful=9), _note(2, "feedback"), _note(1, "reference", helpful=1)]
-    _, kept, dropped = _fit_notes(None, 10, [], notes, [], None)
+    _, kept, dropped = _fit_notes(None, 10, [], notes, None)
     assert dropped == 0 and [n["id"] for n in kept] == [3, 2, 1]  # list order, not rank order
 
 
 def test_the_survivors_of_an_overflow_keep_the_lists_section_order():
     notes = _pool({"feedback": 30, "user": 30, "project": 30, "reference": 30}, hook="w" * 140)
-    _, kept, dropped = _fit_notes("alpha", 50000, ["alpha"], notes, [], None)
+    _, kept, dropped = _fit_notes("alpha", 50000, ["alpha"], notes, None)
     assert dropped > 0
     positions = [notes.index(n) for n in kept]
     assert positions == sorted(positions)
-
-
-def _event(day: int, fact: str, salience: int = 2, project: str | None = "alpha"):
-    return {
-        "id": hash(fact) % 1000,
-        "date": f"2026-10-{day:02d}",
-        "fact": fact,
-        "project": project,
-        "salience": salience,
-    }
-
-
-def test_one_per_day_picks_the_best_salience_and_ties_go_to_the_newest():
-    # _recent_events returns newest first, so within a day the first row is the newest.
-    events = [
-        _event(7, "newest, plain"),
-        _event(7, "older but important", salience=4),
-        _event(7, "oldest important", salience=4),
-        _event(6, "first of day six"),
-        _event(6, "second of day six"),
-    ]
-    got = _one_per_day(events)
-    assert [e["fact"] for e in got] == ["older but important", "first of day six"]
-
-
-def test_one_per_day_keeps_the_five_newest_days_newest_first():
-    events = [_event(d, f"day {d}") for d in (9, 8, 8, 7, 5, 4, 3, 2)]
-    got = _one_per_day(events)
-    assert _EVENT_DAYS == 5
-    assert [e["date"][-2:] for e in got] == ["09", "08", "07", "05", "04"]
-    assert _one_per_day([]) == []
-    assert len(_one_per_day(events, max_days=2)) == 2
-
-
-def test_one_per_day_tolerates_a_missing_salience():
-    events = [
-        _event(3, "a"),
-        {**_event(3, "b"), "salience": None},
-        {"date": "2026-10-02", "fact": "c"},
-    ]
-    got = _one_per_day(events)
-    assert [e["fact"] for e in got] == ["a", "c"]

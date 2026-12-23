@@ -2,9 +2,8 @@
 
 Converts recall into recognition: instead of hoping the agent thinks to search, the
 board puts one bounded text block in front of it — curated note hooks (rules/feedback,
-user facts, project state, references), the last week's milestones, and a banner saying
-what memory exists at all. Bodies stay behind ids; absence from the board means SEARCH
-(recall), not doesn't-exist.
+user facts, project state, references) and a banner saying what memory exists at all.
+Bodies stay behind ids; absence from the board means SEARCH (recall), not doesn't-exist.
 
 Served ONE way: GET /context?project=X — machine-token auth (custom routes bypass
 FastMCP's auth middleware by design), PG work in a threadpool, fail-soft JSON. The
@@ -13,13 +12,13 @@ mirrors preferences_routes). There is deliberately no MCP board tool: the hook
 already injects the block, and a listed tool invites a double-inject (Hermes
 pattern — when injection covers the read, ship no read tool).
 
-The route is the whole session-start read: ``?parts=board,preferences`` adds the
-rendered preferences block (preferences_routes.top_block) to the reply, so a client
-makes one request for both and renders neither.
+The board holds no timeline digest and the route serves no preferences block. Both
+were session-start blocks until a replay test on real sessions (2026-11-28) found that
+removing either one left the agent's first reply unchanged. A client that still asks
+for ``?parts=board,preferences`` gets ``preferences: ""``, which it prints as nothing.
 
 Pure SQL, no embedding calls, target <100ms: the note list (ingestion/db_notes.py's
-select_board_notes), the timeline milestones (timeline_routes._recent_events — reused,
-not duplicated), and two cheap banner aggregates. Each read borrows its own connection
+select_board_notes) and two cheap banner aggregates. Each read borrows its own connection
 through ingestion/pg_pool, one after another, never two at once.
 """
 
@@ -56,10 +55,8 @@ from ingestion.surfaces import (
 from mcp_server import board_serves
 from mcp_server.caller_trust import note_ignored_surface
 from mcp_server.http_helpers import err, unauthorized
-from mcp_server.preferences_routes import top_served
 from mcp_server.recall_query import owner_query_hint
 from mcp_server.recall_warnings import serving_notice
-from mcp_server.timeline_routes import _recent_events
 
 logger = logging.getLogger(__name__)
 
@@ -70,20 +67,6 @@ _OWNER = os.environ.get("SYNAPSE_KG_OWNER_ID", "default")
 # always-injected index, never a context tax. est tokens = chars // 4.
 _MAX_LINES = 80
 _MAX_EST_TOKENS = 2000
-
-# Timeline facts are hook-length lines on the board, never full prose: POST
-# /timeline/events accepts unbounded fact text, and the cap loop can only drop NOTES —
-# without this clamp one verbose feeder would both bust the hard cap and evict every
-# curated note for zero benefit. At most _EVENT_DAYS lines of ~180 chars stays well under
-# the caps.
-_EVENT_FACT_MAX = 160
-
-# "Last 7 days" is a pulse, not a log: one line per day, newest days first, no more than
-# _EVENT_DAYS of them. Ten verbose lines took 27% of the budget on prod's board and
-# pushed out the notes the board exists for. The query still reads a wide pool of events
-# (_EVENT_POOL) so one busy day cannot crowd the other days out before the per-day cut.
-_EVENT_DAYS = 5
-_EVENT_POOL = 300
 
 # Overflow policy: PER-TYPE QUOTAS. The board used to drop project/reference notes first,
 # then user notes, then feedback, so on a full-trust board the feedback hooks alone filled
@@ -150,8 +133,8 @@ _RECENT_PROJECTS_SKIP_SCAN_EXCLUDING = _SKIP_SCAN_TEMPLATE.format(
 # commas or whitespace. Both are empty by default, which leaves every board as it was.
 #   SYNAPSE_BOARD_HIDE_PROJECTS         hidden from every board but the project's own
 #   SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS  hidden from every board, the project's own included
-# The "Last 7 days" digest and the banner's project list are cross-project, so without
-# this one project's milestone text is put in front of every unrelated session.
+# The banner's project list is cross-project, so without this one project's name is put
+# in front of every unrelated session.
 _HIDE_ENV = "SYNAPSE_BOARD_HIDE_PROJECTS"
 _HIDE_ALWAYS_ENV = "SYNAPSE_BOARD_HIDE_PROJECTS_ALWAYS"
 
@@ -165,8 +148,8 @@ def _project_set(raw: str | None) -> frozenset[str]:
 def hidden_projects(project: str | None) -> tuple[list[str], list[str]]:
     """``(exclude, hide_always)`` for a board built for ``project``, each sorted.
 
-    ``exclude`` is what the cross-project sections (the digest, the banner's project
-    list) leave out: the always-hidden projects, plus the hidden ones other than the
+    ``exclude`` is what the cross-project section (the banner's project list) leaves
+    out: the always-hidden projects, plus the hidden ones other than the
     board's own project. ``hide_always`` is the always-hidden list alone, which is all
     that applies to project notes: a project note is only ever on its own project's
     board, so there is nothing to hide across projects.
@@ -292,7 +275,6 @@ def _render(
     project_names: list[str],
     notes: list[dict[str, Any]],
     dropped: int,
-    events: list[dict[str, Any]],
     notice: str | None = None,
     n_projects: int | None = None,
     owner_hint: str = "",
@@ -328,30 +310,7 @@ def _render(
         # nowhere, so pointing at recall would overpromise.
         lines.append(f"(+ {dropped} notes not shown)")
 
-    if events:
-        lines.append("")
-        lines.append("## Last 7 days")
-        for e in events:
-            proj = f" ({e['project']})" if e.get("project") else ""
-            fact = e["fact"]
-            if len(fact) > _EVENT_FACT_MAX:
-                fact = fact[: _EVENT_FACT_MAX - 1] + "…"
-            tid = f" (t:{e['id']})" if e.get("id") is not None else ""
-            lines.append(f"- {str(e['date'])[5:]}{proj}: {fact}{tid}")
     return "\n".join(lines)
-
-
-def _one_per_day(events: list[dict[str, Any]], max_days: int = _EVENT_DAYS) -> list[dict[str, Any]]:
-    """The board's "Last 7 days" rows: each day's best event (highest salience, ties to
-    the newest, which is the order ``_recent_events`` returns), for the ``max_days`` most
-    recent days that have one, newest day first."""
-    best: dict[str, dict[str, Any]] = {}
-    for e in events:
-        day = str(e["date"])
-        held = best.get(day)
-        if held is None or (e.get("salience") or 0) > (held.get("salience") or 0):
-            best[day] = e
-    return [best[day] for day in sorted(best, reverse=True)[:max_days]]
 
 
 def _keep_order(notes: list[dict[str, Any]]) -> list[int]:
@@ -390,7 +349,6 @@ def _fit_notes(
     n_episodes: int,
     project_names: list[str],
     notes: list[dict[str, Any]],
-    events: list[dict[str, Any]],
     notice: str | None,
     n_projects: int | None = None,
     owner_hint: str = "",
@@ -400,9 +358,9 @@ def _fit_notes(
     deserving of the most over-represented type first); the survivors keep their list
     order.
 
-    Guard first: if the fixed portion (banner + clamped events) alone busts the caps, no
-    amount of note-dropping can reach them, so every note is kept rather than draining
-    the board for zero benefit. With event facts clamped this is a residual guard.
+    Guard first: if the fixed portion (the banner) alone busts the caps, no amount of
+    note-dropping can reach them, so every note is kept rather than draining the board
+    for zero benefit. A residual guard.
 
     The fewest drops is found by binary search over the drop count k, which renders
     O(log n) boards instead of one per dropped note (a few hundred live notes made that
@@ -424,7 +382,6 @@ def _fit_notes(
             project_names,
             kept,
             dropped,
-            events,
             notice,
             n_projects,
             owner_hint,
@@ -467,11 +424,10 @@ def build_board(
     """Build the rendered board block. Pure SQL, no embedding calls.
 
     Returns ``{"status": "ok", "text", "n_notes", "overflow", "note_ids",
-    "shown_note_ids", "event_ids", "trust"}``. The three id lists are for the serve
-    record and telemetry, and serve paths pop them before returning the block to callers
-    (the ids the caller needs are inline as ``n:ID`` and ``t:ID``): ``note_ids`` the
-    kept notes in list order (recall_metrics), ``shown_note_ids`` the same in the order
-    the text shows them, ``event_ids`` the "Last 7 days" lines' ids, top first.
+    "shown_note_ids", "trust"}``. The two id lists are for the serve record and
+    telemetry, and serve paths pop them before returning the block to callers (the ids
+    the caller needs are inline as ``n:ID``): ``note_ids`` the kept notes in list order
+    (recall_metrics), ``shown_note_ids`` the same in the order the text shows them.
 
     ``notice`` is a serve-nothing explanation (recall_warnings.serving_notice) that the
     route computed for an authenticated caller. It renders as a ``WARNING:`` line right
@@ -480,7 +436,7 @@ def build_board(
 
     ``trust`` is the caller's verdict, resolved from its credential by the route. On a
     restricted verdict the notes section is filtered to ``audience='work-safe'``, and
-    the digest + banner are filtered to the surface's project allowlist plus, for a
+    the banner is filtered to the surface's project allowlist plus, for a
     credential-bound surface, what that surface ingested itself (schema 057).
     ``surface`` is the in-process alternative for server-side callers and tests: a
     surface id resolved here, FAIL-CLOSED at every step (absent, unregistered, or
@@ -494,8 +450,8 @@ def build_board(
     the queries rather than as a post-pass a failure could skip.
 
     Hidden projects (``hidden_projects``: two env lists, empty by default) follow the
-    same rule, for every trust verdict: the digest and the banner's project list leave
-    out the hidden projects other than this board's own, and the always-hidden list also
+    same rule, for every trust verdict: the banner's project list leaves out the hidden
+    projects other than this board's own, and the always-hidden list also
     takes a project's notes off its own board.
     """
     exclude, hide_always = hidden_projects(project)
@@ -516,22 +472,6 @@ def build_board(
     except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
         notes = []
 
-    try:
-        events = _one_per_day(
-            _recent_events(
-                db_url,
-                days=7,
-                min_salience=2,
-                limit=_EVENT_POOL,
-                project=None,
-                allowed_projects=allowed,
-                own_surface=own,
-                exclude_projects=exclude,
-            )
-        )
-    except psycopg.errors.UndefinedTable:
-        events = []
-
     n_episodes, n_projects, project_names = _banner_stats(
         db_url, allowed_projects=allowed, own_surface=own, exclude_projects=exclude
     )
@@ -539,7 +479,7 @@ def build_board(
     # A restricted surface is not served the owner's facts, and is not told the owner's name.
     owner_hint = "" if st.restricted else owner_query_hint(owner_name())
     text, kept, dropped = _fit_notes(
-        project, n_episodes, project_names, notes, events, notice, n_projects, owner_hint
+        project, n_episodes, project_names, notes, notice, n_projects, owner_hint
     )
 
     out: dict[str, Any] = {
@@ -549,7 +489,6 @@ def build_board(
         "overflow": dropped,
         "note_ids": [n["id"] for n in kept],
         "shown_note_ids": board_serves.note_ids_in_board_order(kept, _TYPE_ORDER),
-        "event_ids": [int(e["id"]) for e in events if e.get("id") is not None],
         # Told to the caller so an unexpectedly thin board is diagnosable as "this host
         # isn't registered" instead of "memory is empty". It reveals nothing filtered.
         "trust": st.reported,
@@ -587,9 +526,10 @@ def record_board_metrics(engine: Any, source: str, ms_total: float, board: dict[
 
 
 #: Keys of build_board's result that are for the server only, never the reply.
-_SERVER_ONLY = ("note_ids", "shown_note_ids", "event_ids")
+_SERVER_ONLY = ("note_ids", "shown_note_ids")
 
-#: What a /context reply can hold: ``text`` (the board) and ``preferences``.
+#: The part names a ``?parts=`` may carry. ``preferences`` is still accepted, for the
+#: clients that ask for it, and is always answered with an empty block.
 PARTS = frozenset({"board", "preferences"})
 
 
@@ -600,16 +540,6 @@ def wanted_parts(raw: str | None) -> frozenset[str]:
     if raw is None:
         return frozenset({"board"})
     return PARTS & {name.strip() for name in raw.split(",")}
-
-
-def _preferences(db_url: str, trust: SurfaceTrust) -> tuple[str, list[int]]:
-    """The reply's preferences block and the ids of its lines; ("", []) when it cannot
-    be built. The lesser piece never costs the caller its board."""
-    try:
-        return top_served(db_url, trust)
-    except Exception as e:
-        logger.warning("preferences block failed: %s", e)
-        return "", []
 
 
 def register(
@@ -634,8 +564,8 @@ def register(
     a serve-nothing verdict put its explanation at the top of the board. None (an open
     server, or a caller that does not wire it) keeps the board silent, as before.
 
-    Each reply that built a part is recorded in ``board_serves`` (schema 071) after it
-    is sent: the ids it showed, in order, and the session id the client names in
+    Each reply that built the board is recorded in ``board_serves`` (schema 071) after
+    it is sent: the note ids it showed, in order, and the session id the client names in
     ``?session=`` (mcp_server/board_serves.py). The reply itself is unchanged by it.
     """
     if not db_url:
@@ -646,8 +576,9 @@ def register(
     async def board_context(request: Request) -> JSONResponse:
         """What a session starts with, rendered for the client's session-start hook: the
         board (one bounded always-relevant index block, not query-blind recall
-        injection) as ``text`` and, when asked for in ``?parts=``, the preferences
-        block as ``preferences``. Only the parts asked for are built."""
+        injection) as ``text``. A request for the ``preferences`` part gets ``""``:
+        the key is kept so that a client from before the block's removal prints nothing
+        instead of reading ``/preferences/top`` and rendering the block itself."""
         if not authorized(request):
             return unauthorized()
         project = request.query_params.get("project") or None
@@ -682,16 +613,12 @@ def register(
             serve.parts.append("board")
             serve.board_text = str(reply.get("text") or "")
             serve.note_ids = list(reply.get("shown_note_ids") or [])
-            serve.event_ids = list(reply.get("event_ids") or [])
             serve.notes_dropped = int(reply.get("overflow") or 0)
             serve.ms_build = ms
             for key in _SERVER_ONLY:
                 reply.pop(key, None)
         if "preferences" in want:
-            text, pref_ids = await run_in_threadpool(_preferences, db_url, trust)
-            reply["preferences"] = text
-            serve.parts.append("preferences")
-            serve.prefs_text, serve.pref_ids = text, pref_ids
+            reply["preferences"] = ""
         # Written after the reply is sent, so the record never delays a session start.
         task = BackgroundTask(board_serves.record, db_url, serve) if serve.parts else None
         return JSONResponse(reply, background=task)

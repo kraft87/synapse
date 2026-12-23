@@ -620,7 +620,9 @@ The core ports the hooks' behaviour and wording, with these differences:
   `legacy_token`); the harness that has those files reads them.
 - **Session-start order** is notice, upload warning, board, preferences in every harness.
   The board and the preferences are one request (`context.server_parts`:
-  `GET /context?parts=board,preferences`) and both are rendered by the server. A piece
+  `GET /context?parts=board,preferences`) and both are rendered by the server. A server
+  from 2026-12-22 on answers the preferences part with an empty string, so nothing is
+  printed for it. A piece
   switched off is not asked for. A server from before the `parts` parameter answers
   with the board alone; its preferences are then read from `/preferences/top` and
   rendered by the client, in what is left of the same timeout. The request names the

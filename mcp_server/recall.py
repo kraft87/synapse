@@ -92,7 +92,7 @@ _RRF_K = 60
 # from 2026-07-28: 0 helpful citations in 100 rated recalls while eating 524 served slots,
 # and no chronology gaps appeared in feedback missing-reports during the off-window.
 # Lifetime t: citations: 39 helpful / 92 noise (30% precision, below facts). The
-# timeline_events store, its ingestion gate, and the board's "Last 7 days" block
+# timeline_events store, its ingestion gate and its read route
 # (timeline_routes._recent_events) are untouched — only retrieval is gone.
 # The preferences leg (schema 035) was REMOVED from recall on 2026-07-27. Measured on
 # recall_feedback + recall_metrics since b6dcaf3 (2026-07-22, when all six buckets became
