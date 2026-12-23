@@ -11,6 +11,32 @@ change; the minor (`0.24.x` to `0.25.0`) when the client gains something a user 
 has to do differently, such as a new command, harness, platform or setting, or a changed
 default.
 
+## 2026-12-23 — one-shot `claude -p` calls skip every SessionStart hook (plugin 0.27.1)
+
+**What changed**
+
+- **The guard now covers all six SessionStart hooks.** 0.27.0 stopped the board fetch and
+  the upload of a one-shot `claude -p` call. The other five hooks still ran on every call:
+  skills sync, config sync, the git feeder, the catch-up sweep and the remember spool. Each
+  now returns at once under a one-shot call (`oneshot.skip_hook`, the same command-line
+  test as the board). A session started later does the work, so nothing is lost, only
+  delayed.
+- **Measured on a real call** (Claude Code 2.1.357, Linux, a local stand-in server, skills
+  sync, config sync and one timeline repo switched on): with the guard off
+  (`SYNAPSE_ONESHOT=1`) one call made 11 requests at session start and started a sweep
+  over 20 old transcripts; with the guard on it made 0 requests and started no sweep. Two
+  runs each way, the same counts.
+- **Still fail-open.** A command line that cannot be read is a session, and
+  `SYNAPSE_ONESHOT=1` runs everything as before.
+
+**Not covered**
+
+- The per-prompt hooks (the recall reminder, the tool-call hooks) still run under a
+  one-shot call. They make no request of their own.
+- A machine that only ever runs one-shot calls never runs the catch-up sweep or flushes
+  the remember spool. The Stop hook still uploads each real session's own turns.
+- Not run on macOS or Windows.
+
 ## 2026-12-22 — board: the timeline digest and the preferences block are removed
 
 **What changed**

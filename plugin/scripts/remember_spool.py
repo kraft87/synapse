@@ -64,6 +64,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import oneshot
 from synapse_filelock import lock_exclusive
 
 
@@ -607,6 +608,8 @@ def main(argv: list[str]) -> int:
     if cmd == "post-tool-use":
         return _post_tool_use()
     if cmd == "session-start":
+        if oneshot.skip_hook():
+            return 0  # a one-shot `claude -p` call: the next session flushes the spool
         return _session_start()
     print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
     return 2

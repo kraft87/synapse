@@ -24,6 +24,12 @@ Two tests, because the two hooks see different things:
   came from the caller's input (``turnOrigin: sdk``), not from a person
   (``human``) or anything else.
 
+The other SessionStart hooks (skills sync, config sync, the git feeder, the catch-up sweep
+and the remember spool) use the first test through ``skip_hook``: a script call that
+publishes the machine's skills and settings and sweeps old transcripts, once per item, is
+load on the server and time on every call for nothing. A session started later does that
+work.
+
 Both FAIL OPEN: a command line that cannot be read, or a transcript written by a Claude
 Code that does not stamp these fields, is treated as a session, so the worst outcome of
 a wrong guess is the behaviour from before the guard.
@@ -146,6 +152,18 @@ def process_is_oneshot() -> bool:
     """True when this hook runs under a one-shot ``claude -p`` call. Never raises."""
     try:
         return argv_is_oneshot(_claude_argv())
+    except Exception:
+        return False
+
+
+def skip_hook() -> bool:
+    """True when a SessionStart hook runs under a one-shot ``claude -p`` call and the guard
+    is on: the hook then does nothing. The setting is read first, so with the guard off no
+    process is looked at. Never raises."""
+    try:
+        import config
+
+        return guard_on(config.live_settings()) and process_is_oneshot()
     except Exception:
         return False
 

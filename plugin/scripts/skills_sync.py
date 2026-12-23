@@ -67,6 +67,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import oneshot
 import synapse_project
 
 
@@ -561,6 +562,8 @@ def _sync(
 def main() -> None:
     if not config.SKILLS_SYNC:
         return  # opt-in feature; off unless SYNAPSE_SKILLS_SYNC=1
+    if oneshot.skip_hook():
+        return  # a one-shot `claude -p` call: the next session syncs
     try:
         n = _sync("global", config.SKILLS_DIR)
         proj = os.environ.get("CLAUDE_PROJECT_DIR")

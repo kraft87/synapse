@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import oneshot
 import synapse_project
 
 _GLOBAL_GLOBS = ["CLAUDE.md", "rules/**/*.md"]
@@ -67,6 +68,8 @@ def _publish(scope: str, file_key: str, p: Path) -> None:
 def main() -> None:
     if not config.CONFIG_SYNC:
         return
+    if oneshot.skip_hook():
+        return  # a one-shot `claude -p` call: the next session publishes
     try:
         for scope, file_key, p in _targets():
             _publish(scope, file_key, p)

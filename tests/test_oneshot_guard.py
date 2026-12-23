@@ -24,7 +24,17 @@ import pytest
 from tests.helpers.client_core import fake_urlopen, requested
 
 _SCRIPTS = Path(__file__).resolve().parents[1] / "plugin" / "scripts"
-_HOOK_MODULES = ("config", "enroll", "oneshot", "board_block")
+_HOOK_MODULES = (
+    "config",
+    "enroll",
+    "oneshot",
+    "board_block",
+    "skills_sync",
+    "config_sync",
+    "git_feeder",
+    "remember_spool",
+    "ingest_hook",
+)
 
 
 def _load(name: str, alias: str | None = None) -> ModuleType:
@@ -316,3 +326,98 @@ def test_the_setting_serves_a_one_shot_call_its_board(monkeypatch, tmp_path, cap
     monkeypatch.setattr(mod.oneshot, "_argv", lambda pid: pytest.fail("process read"))
     assert [path for path, _ in _start(monkeypatch, mod)] == ["/context"]
     assert _BOARD["text"] in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# The other SessionStart hooks: skills sync, config sync, the git feeder, the catch-up
+# sweep and the remember spool do nothing under a one-shot call.
+# ---------------------------------------------------------------------------
+
+_ONE_SHOT = ["claude", "-p", "--model", "haiku"]
+_SESSION = ["claude", "--print", "--input-format", "stream-json"]
+
+
+def _run_skills_sync(mod: ModuleType, ran: list[str]) -> None:
+    mod._sync = lambda *a, **k: ran.append("work") or (0, 0, 0)
+    mod.main()
+
+
+def _run_config_sync(mod: ModuleType, ran: list[str]) -> None:
+    mod._targets = lambda: ran.append("work") or []
+    mod.main()
+
+
+def _run_git_feeder(mod: ModuleType, ran: list[str]) -> None:
+    mod._push_repo = lambda *a, **k: ran.append("work")
+    mod.main()
+
+
+def _run_remember_spool(mod: ModuleType, ran: list[str]) -> None:
+    mod._session_start = lambda: ran.append("work") or 0
+    assert mod.main(["session-start"]) == 0
+
+
+def _run_catchup(mod: ModuleType, ran: list[str]) -> None:
+    mod._spawn_detached = lambda args: ran.append("work")
+    mod._emit_failure_warning = lambda: ran.append("warning")
+    mod.sys.argv = ["ingest_hook.py", "--catchup"]
+    mod.main()
+
+
+_START_HOOKS = {
+    "skills_sync": _run_skills_sync,
+    "config_sync": _run_config_sync,
+    "git_feeder": _run_git_feeder,
+    "remember_spool": _run_remember_spool,
+    "ingest_hook": _run_catchup,
+}
+
+
+def _start_hook(monkeypatch, tmp_path, name: str, argv: list[str]) -> list[str]:
+    """Run one SessionStart hook under a Claude Code process with ``argv``; the list says
+    whether the hook did its work."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    projects = tmp_path / "claude" / "projects"
+    projects.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("SYNAPSE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SYNAPSE_INGEST_LOG", str(tmp_path / "hook.log"))
+    monkeypatch.setenv("SYNAPSE_URL", "http://synapse.test")
+    monkeypatch.setenv("SYNAPSE_SKILLS_SYNC", "1")
+    monkeypatch.setenv("SYNAPSE_CONFIG_SYNC", "1")
+    monkeypatch.setenv("SYNAPSE_TIMELINE_REPOS", str(repo))
+    monkeypatch.setenv("CLAUDE_PID", "4242")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(tmp_path)})))
+    monkeypatch.setattr(sys, "argv", list(sys.argv))
+    fake_urlopen(monkeypatch, {"status": "ok"})
+    mod = _load(name, f"{name}_start_hook_test")
+    monkeypatch.setattr(mod.oneshot, "_argv", lambda pid: argv)
+    ran: list[str] = []
+    _START_HOOKS[name](mod, ran)
+    return ran
+
+
+@pytest.mark.parametrize("name", sorted(_START_HOOKS))
+def test_a_start_hook_does_nothing_under_a_one_shot_call(monkeypatch, tmp_path, name):
+    monkeypatch.delenv("SYNAPSE_ONESHOT", raising=False)
+    assert _start_hook(monkeypatch, tmp_path, name, _ONE_SHOT) == []
+
+
+@pytest.mark.parametrize("name", sorted(_START_HOOKS))
+def test_a_start_hook_does_its_work_in_a_print_mode_session(monkeypatch, tmp_path, name):
+    monkeypatch.delenv("SYNAPSE_ONESHOT", raising=False)
+    assert "work" in _start_hook(monkeypatch, tmp_path, name, _SESSION)
+
+
+@pytest.mark.parametrize("name", sorted(_START_HOOKS))
+def test_the_setting_runs_a_start_hook_under_a_one_shot_call(monkeypatch, tmp_path, name):
+    monkeypatch.setenv("SYNAPSE_ONESHOT", "1")
+    assert "work" in _start_hook(monkeypatch, tmp_path, name, _ONE_SHOT)
+
+
+def test_a_hook_whose_process_cannot_be_read_does_its_work(monkeypatch, tmp_path):
+    monkeypatch.delenv("SYNAPSE_ONESHOT", raising=False)
+    assert "work" in _start_hook(monkeypatch, tmp_path, "config_sync", [])
